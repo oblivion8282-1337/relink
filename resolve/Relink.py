@@ -21,7 +21,7 @@ import time
 # The folder with the `relink` binary and `bridge/`. Resolve runs the script text
 # without `__file__`, so the path cannot follow the script's location: change it here
 # when the project moves.
-PROJECT = "/home/michael/.zcode/workspace/draft-14ca9a3c-ec3e-4b0a-874a-c9fe2b206003"
+PROJECT = "/home/michael/Dokumente/relink"
 
 
 def open_log():
