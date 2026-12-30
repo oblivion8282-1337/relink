@@ -285,14 +285,13 @@ pub fn draw(s: relink.app.State, mut v: ui.View<relink.app.Msg>) {
             v.spacer("gap", .Fill, .Hug)
             v.field("query", "Filtern…", s.query.clone(), ui.FieldSpec { w: .Fixed { pt: 240.0 } }, { move text => .SetQuery(text) })
         }
-        if !s.recent.is_empty() {
+        // Folders of earlier starts to choose from; nothing to choose, no line.
+        let others = relink.app.other_folders(s)
+        if !others.is_empty() {
             v.row("quick", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                 v.text("qlabel", "Zuletzt:", muted)
-                for i in 0..s.recent.len() {
-                    let folder = s.recent[i].clone()
-                    // The active folder already stands in the line above.
-                    if folder == s.folder { continue }
-                    v.button("recent$i", recent_label(folder), .SetFolder(folder))
+                for i in move others {
+                    v.button("recent$i", recent_label(s.recent[i]), .SetFolder(s.recent[i].clone()))
                 }
             }
         }
@@ -642,6 +641,20 @@ test "the window shows what it will do" {
     assert w.a11y.speak(quick.child("recent0")) == "test2, button"
     assert w.a11y.speak(quick.child("recent1")) == "Nikon_Test, button"
     assert recent_label("/") == "/" && recent_label("/home/u/Videos/test2/") == "test2"
+    // With one of them active only the other is offered.
+    s.folder = "/home/u/Videos/test2"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.a11y.speak(quick.child("recent0")) == "" && w.a11y.speak(quick.child("recent1")) == "Nikon_Test, button"
+    // With nothing left to choose, the line is not drawn at all.
+    s.recent = [s.folder.clone()]
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.a11y.speak(quick.child("qlabel")) == ""
+    s.recent = ["/home/u/Videos/test2", "/home/u/Videos/Nikon_Test"]
+    s.folder = ""
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w.a11y.speak(table.child("thead").child("tc5")) == "Gefunden, text"
     assert w.a11y.speak(row.child("name")) == "DSC_1694.R3D, text"
     assert w.a11y.speak(row.child("found").child("ftext")) == drawn("→ test/DSC_1694.R3D, text")

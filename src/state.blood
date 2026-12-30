@@ -148,6 +148,16 @@ pub fn roots_for(s: State) -> Vec<str> {
     roots
 }
 
+/// Positions of the remembered search folders other than the active one; the active one
+/// already stands in the folder line.
+pub fn other_folders(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.recent.len() {
+        if s.recent[i] != s.folder { out.push(i) }
+    }
+    out
+}
+
 /// How many rows "Verknüpfen" will relink: the selected ones with a target, or with a
 /// file the user chose for them.
 pub fn relinkable(s: State) -> u64 {
