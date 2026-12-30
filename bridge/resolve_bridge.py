@@ -139,6 +139,17 @@ def current_project(resolve):
     return project
 
 
+def expect_project(resolve, req):
+    """The current project, refused when the caller meant another one: the user may
+    switch projects in Resolve while the tool's window still shows the old one."""
+    project = current_project(resolve)
+    wanted = req.get("project")
+    if wanted and project.GetName() != wanted:
+        raise BridgeError("project_changed",
+                          "Resolve has the project {!r} open, not {!r}.".format(project.GetName(), wanted))
+    return project
+
+
 def items_by_media_id(mp):
     """media_id -> clip for every clip that has an id."""
     found = {}
@@ -205,7 +216,7 @@ def op_list(resolve, _req):
 
 
 def op_apply(resolve, req):
-    project = current_project(resolve)
+    project = expect_project(resolve, req)
     mp = project.GetMediaPool()
     items = items_by_media_id(mp)
     results = []
@@ -234,12 +245,14 @@ def op_apply(resolve, req):
 
 
 def op_select(resolve, req):
-    """Shows a clip in Resolve's media pool: opens its folder and selects it."""
-    project = current_project(resolve)
+    """Shows a clip in Resolve's media pool: the Media page, its folder, the clip selected."""
+    project = expect_project(resolve, req)
     mp = project.GetMediaPool()
     media_id = req.get("media_id")
     for clip, folder, _path in walk_media_pool(mp):
         if clip.GetMediaId() == media_id:
+            # The pool is only in sight from the Media page (measured on Resolve 21.2).
+            resolve.OpenPage("media")
             mp.SetCurrentFolder(folder)
             mp.SetSelectedClip(clip)
             return {"selected": True}
@@ -409,6 +422,10 @@ class FakeResolve:
     def GetVersionString(self):
         return "0.0"
 
+    def OpenPage(self, page):
+        self.page = page
+        return True
+
     def GetProjectManager(self):
         return self
 
@@ -458,9 +475,20 @@ def selftest():
     tl_item = fake.timeline.GetItemListInTrack("video", 1)[0]
     assert tl_item.GetFlagList() == ("Red",), tl_item.GetFlagList()
     assert fake.mp.relinks == [(["id2"], "/new")], fake.mp.relinks
-    out = run({"op": "select", "media_id": "id2"})
+    out = run({"op": "select", "media_id": "id2", "project": "Selftest"})
     assert out == {"selected": True} and fake.mp.selected is clips[1], out
     assert fake.mp.current.GetName() == "B-Roll", fake.mp.current.GetName()
+    assert fake.page == "media", fake.page  # the pool is in sight from there
+    # Another project open in Resolve than the one the caller meant: nothing happens.
+    relinks = list(fake.mp.relinks)
+    for op in ({"op": "apply", "project": "Other", "actions": [{"kind": "relink_folder", "media_ids": ["id2"], "folder": "/x"}]},
+               {"op": "select", "project": "Other", "media_id": "id2"}):
+        try:
+            run(op)
+            raise AssertionError("project_changed expected")
+        except BridgeError as err:
+            assert err.code == "project_changed", err.code
+    assert fake.mp.relinks == relinks and fake.mp.selected is clips[1]
     try:
         run({"op": "select", "media_id": "?"})
         raise AssertionError("unknown_media_id expected")
@@ -471,7 +499,7 @@ def selftest():
         raise AssertionError("bad_request expected")
     except BridgeError as err:
         assert err.code == "bad_request"
-    checks = 16
+    checks = 20
     print("selftest ok ({})".format(checks))
     return 0
 

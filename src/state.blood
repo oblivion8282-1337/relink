@@ -32,6 +32,9 @@ pub struct State {
     pub unchecked: Set<str>
     /// Paths the user picked for clips the search could not settle.
     pub chosen: Map<str, str>
+    /// Search folders of earlier starts, the newest first, as a quick choice under the
+    /// folder line.
+    pub recent: Vec<str> = []
     /// The clip shown in the details pane (`media_id`), "" for none.
     pub detail: str = ""
     /// A message at the bottom of the window; "" hides it.
@@ -71,6 +74,8 @@ pub enum Msg {
     Refresh
     Loaded(Result<Snapshot, str>)
     SetFolder(str)
+    /// The remembered search folders after the latest choice, the newest first.
+    Recent(Vec<str>)
     PickFolder
     FolderPicked(Option<str>)
     FolderCancelled
@@ -238,6 +243,10 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Cmd> {
         }
         .Loaded(.Ok(snapshot)) => {
             s.phase = .Ready
+            // Resolve may have another project open by now; the rows are its clips then.
+            if !s.project.is_empty() && s.project != snapshot.project {
+                s.notice = "In Resolve ist jetzt das Projekt „${snapshot.project}“ offen; die Liste zeigt dessen Clips."
+            }
             s.project = snapshot.project
             s.pool_total = snapshot.total
             s.rows = rows_for(move snapshot.offline, s.index)
@@ -256,6 +265,7 @@ pub fn reduce(mut s: State, move msg: Msg) -> Vec<Cmd> {
             if s.browser.is_empty() { s.browser = s.folder.clone() }
             cmds.push(.ListDirs(s.browser.clone()))
         }
+        .Recent(folders) => s.recent = folders
         .FolderCancelled => ()
         .BrowserDirs(dirs) => s.dirs = dirs
         .PickFolder => cmds.push(.PickFolder),
@@ -431,6 +441,13 @@ test "a snapshot fills the rows, a scan settles them, the button plans" {
         assert s.notice == "Nichts ausgewählt – zum Verknüpfen die Zeilen ankreuzen." && !s.busy
         let _ = reduce(mut s, .ToggleAll)
         assert s.unchecked.is_empty()
+        // Another project open in Resolve shows in the message line; nothing of the old
+        // project is left to act on.
+        let _ = reduce(mut s, .DismissNotice)
+        let cmds = reduce(mut s, .Loaded(.Ok(Snapshot { project: "other", total: 1, offline: [clip("9", "x.mp4")] })))
+        assert s.project == "other" && s.rows.len() == 1 && s.rows[0].clip.media_id == "9"
+        assert s.notice == "In Resolve ist jetzt das Projekt „other“ offen; die Liste zeigt dessen Clips."
+        assert cmds.len() == 1 && cmds[0] is .Scan { .. } && plan_for(s).steps.is_empty()
         // A search folder that cannot be read is said; a vanished old folder is not.
         let _ = reduce(mut s, .SetFolder("/gone"))
         let _ = reduce(mut s, .Scanned(.Ok(relink.scan.scan(["/gone", "/old"]))))

@@ -1,11 +1,16 @@
 namespace relink.store
 
-/// What the tool remembers between starts: the last search folder, so the window opens
-/// with results. "" for none.
+/// What the tool remembers between starts: the search folder of the last start, so the
+/// window opens with results ("" for none), and the last few search folders as a quick
+/// choice, the newest first.
 @derive(std.Json, Eq)
 pub struct Settings {
     pub folder: str = ""
+    pub recent: Vec<str> = []
 }
+
+/// How many search folders are kept for the quick choice.
+pub const RECENT_MAX: u64 = 4
 
 /// One relink run for the undo log: every path change with the time it happened.
 @derive(std.Json)
@@ -71,6 +76,19 @@ pub fn save(settings: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
     write(SETTINGS_FILE, std.json.encode(settings))
 }
 
+/// The settings after `folder` was chosen: it leads the remembered folders, which keep
+/// their order and lose the oldest beyond `RECENT_MAX`. An empty folder changes nothing.
+pub fn remember(folder: str, move settings: Settings) -> Settings {
+    if folder.is_empty() { return settings }
+    let recent: Vec<str> = [folder.clone()]
+    for old in move settings.recent {
+        if recent.len() == RECENT_MAX { break }
+        if old == folder || old.is_empty() { continue }
+        recent.push(old)
+    }
+    Settings { folder: folder.clone(), recent }
+}
+
 /// Appends a run to the undo log, one JSON object per line; false when the log could not
 /// be written, so the caller can say so. `relink log` shows the log.
 pub fn log(project: str, move changes: Vec<relink.plan.Change>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -102,8 +120,8 @@ test "settings and the undo log round-trip" {
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
         std.sys.Env.Test.set("RELINK_STATE_DIR", "/state/relink")
         assert load() == Settings {} && log_entries().is_empty()
-        assert save(Settings { folder: "/media/Day1" })
-        assert load() == Settings { folder: "/media/Day1" }
+        assert save(remember("/media/Day1", remember("/media/Day2", load())))
+        assert load() == Settings { folder: "/media/Day1", recent: ["/media/Day1", "/media/Day2"] }
         assert log("relink", [change("a", "A001.mp4")])
         // Nothing relinked, nothing logged.
         assert log("relink", [])
@@ -117,6 +135,21 @@ test "settings and the undo log round-trip" {
         std.sys.write_text(path, "garbage\n${std.sys.Fs.read_text(path)?}")?
         assert log_entries().len() == 2
     }
+}
+
+test "remembered search folders: newest first, without doubles, at most four" {
+    let first = remember("/a", Settings {})
+    assert first == Settings { folder: "/a", recent: ["/a"] }
+    let third = remember("/b", remember("/c", first))
+    assert third == Settings { folder: "/b", recent: ["/b", "/c", "/a"] }
+    // Choosing one again moves it to the front instead of listing it twice.
+    let again = remember("/c", third.clone())
+    assert again.recent == ["/c", "/b", "/a"] && again.folder == "/c"
+    let many = remember("/e", remember("/d", again))
+    assert many.recent == ["/e", "/d", "/c", "/b"] && many.recent.len() == RECENT_MAX
+    assert remember("", many.clone()) == many
+    // A settings file from before there were remembered folders still reads.
+    assert std.json.decode<Settings>(r#"{"folder":"/old"}"#)? == Settings { folder: "/old", recent: [] }
 }
 
 test "a broken settings file falls back to defaults" {

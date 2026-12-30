@@ -113,16 +113,18 @@ pub fn list(b: Bridge) -> relink.model.ListReply needs { std.sys.Process } fails
     }
 }
 
-pub fn apply(b: Bridge, move actions: Vec<relink.model.Action>) -> relink.model.ApplyReply needs { std.sys.Process } fails { BridgeError } {
-    let raw = call(b, std.json.encode(relink.model.Request { op: "apply", actions: move actions }))?
+/// Relinks; `project` is the one the actions were planned for, so that a project the
+/// user switched to in the meantime is left alone.
+pub fn apply(b: Bridge, project: str, move actions: Vec<relink.model.Action>) -> relink.model.ApplyReply needs { std.sys.Process } fails { BridgeError } {
+    let raw = call(b, std.json.encode(relink.model.Request { op: "apply", project: project.clone(), actions: move actions }))?
     try { std.json.decode<relink.model.ApplyReply>(raw)? } catch {
         std.json.Bad { .. } => fail .BadOutput { detail: raw }
     }
 }
 
 /// Shows a clip in Resolve's media pool. `select` answers with the same shape as `ping`.
-pub fn select(b: Bridge, media_id: str) -> relink.model.PingReply needs { std.sys.Process } fails { BridgeError } {
-    let raw = call(b, std.json.encode(relink.model.Request { op: "select", media_id: media_id.clone() }))?
+pub fn select(b: Bridge, project: str, media_id: str) -> relink.model.PingReply needs { std.sys.Process } fails { BridgeError } {
+    let raw = call(b, std.json.encode(relink.model.Request { op: "select", media_id: media_id.clone(), project: project.clone() }))?
     try { std.json.decode<relink.model.PingReply>(raw)? } catch {
         std.json.Bad { .. } => fail .BadOutput { detail: raw }
     }

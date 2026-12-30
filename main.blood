@@ -220,7 +220,7 @@ pub fn apply_cmd(folder: str, dry_run: bool) -> u8 needs { std.sys.Host } fails 
         return 0
     }
     let actions = relink.plan.to_actions(move plan.steps)
-    let reply = match try relink.bridge.apply(b, actions) {
+    let reply = match try relink.bridge.apply(b, project, actions) {
         .Ok(reply) => reply
         .Err(e) => return report(e)
     }

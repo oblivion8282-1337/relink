@@ -21,11 +21,14 @@ pub struct Clip {
     pub frames: str
 }
 
-/// A request for the adapter; encoded with `std.json.encode`.
+/// A request for the adapter; encoded with `std.json.encode`. `project` names the
+/// project the caller meant; the adapter refuses to change anything when Resolve has
+/// another one open by then.
 @derive(std.Json)
 pub struct Request {
     pub op: str
     pub media_id: str = ""
+    pub project: str = ""
     pub actions: Vec<Action> = []
 }
 
@@ -101,5 +104,5 @@ test "encode a request" {
     assert text.contains(r#""op":"apply""#) && text.contains(r#""kind":"relink_folder""#)
     assert text.contains(r#""media_ids":["a","b"]"#) && text.contains(r#""folder":"/new""#)
     let ping = std.json.encode(Request { op: "ping" })
-    assert ping == r#"{"op":"ping","media_id":"","actions":[]}"#
+    assert ping == r#"{"op":"ping","media_id":"","project":"","actions":[]}"#
 }

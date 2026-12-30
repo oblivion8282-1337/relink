@@ -19,25 +19,33 @@ pub const HEIGHT: f32 = 640.0
 /// may provide the window service.
 pub fn initial() -> relink.app.State needs { std.sys.Host } {
     let s = relink.app.State.new()
-    let _ = relink.app.reduce(mut s, .SetFolder(relink.store.load().folder))
+    let settings = relink.store.load()
+    let recent = settings.recent.clone()
+    let _ = relink.app.reduce(mut s, .Recent(recent))
+    let _ = relink.app.reduce(mut s, .SetFolder(settings.folder))
     let _ = relink.app.reduce(mut s, .Loaded(load()))
     let roots = relink.app.roots_for(s)
     let _ = relink.app.reduce(mut s, .Scanned(.Ok(relink.scan.scan(roots))))
     s
 }
 
-/// Keeps the search folder for the next start. One that cannot be remembered costs a
-/// click then; that is not worth a message.
-priv fn remember(folder: str) needs { std.sys.Env, std.sys.Fs } {
-    let _ = relink.store.save(relink.store.Settings { folder: folder.clone() })
+/// Keeps `folder` as the search folder for the next start, in front of the remembered
+/// ones, and hands those back for the quick choice. A folder that cannot be written
+/// costs a click at the next start; that is not worth a message.
+priv fn remember(folder: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let settings = relink.store.remember(folder, relink.store.load())
+    let _ = relink.store.save(settings)
+    settings.recent
 }
 
 /// Runs what `reduce` decided; every result comes back as a message through `cmds`.
 pub fn on(mut s: relink.app.State, move msg: relink.app.Msg, move cmds: ui.Cmds<relink.app.Msg>) -> ui.Cmds<relink.app.Msg> needs { std.sys.Host, ui.desktop.Host } {
-    match msg {
-        .SetFolder(path) | .FolderPicked(.Some(path)) => remember(path)
-        .BrowserChoose => remember(s.browser.trim())
-        _ => ()
+    // The folders are read before `reduce` handles the message: `BrowserChoose` uses the
+    // browser's path, which `reduce` then turns into the search folder.
+    let recent: Option<Vec<str>> = match msg {
+        .SetFolder(path) | .FolderPicked(.Some(path)) => .Some(remember(path))
+        .BrowserChoose => .Some(remember(s.browser.trim()))
+        _ => .None
     }
     let work = relink.app.reduce(mut s, move msg)
     for cmd in move work {
@@ -45,7 +53,7 @@ pub fn on(mut s: relink.app.State, move msg: relink.app.Msg, move cmds: ui.Cmds<
             .LoadClips => cmds.send(.Loaded(load()))
             .Scan(roots) => cmds.send(.Scanned(.Ok(relink.scan.scan(roots))))
             .Apply { actions, changes, skipped } => cmds.send(.Applied(apply(s.project, move actions, move changes, skipped)))
-            .ShowInPool(id) => cmds.send(.Shown(show_in_pool(id)))
+            .ShowInPool(id) => cmds.send(.Shown(show_in_pool(s.project, id)))
             .ListDirs(path) => cmds.send(.BrowserDirs(list_dirs(path)))
             .PickFolder => match pick_folder(s.folder) {
                 .Chosen(path) => cmds.send(.FolderPicked(.Some(path)))
@@ -54,6 +62,7 @@ pub fn on(mut s: relink.app.State, move msg: relink.app.Msg, move cmds: ui.Cmds<
             }
         }
     }
+    if recent is .Some(folders) { cmds.send(.Recent(folders)) }
     move cmds
 }
 
@@ -81,7 +90,7 @@ priv fn apply(project: str, move actions: Vec<relink.model.Action>, move changes
         .Ok(b) => b
         .Err(e) => return .Err(explain(e))
     }
-    match try relink.bridge.apply(b, move actions) {
+    match try relink.bridge.apply(b, project, move actions) {
         .Err(e) => .Err(explain(e))
         .Ok(reply) => {
             let refused: Vec<str> = []
@@ -95,10 +104,10 @@ priv fn apply(project: str, move actions: Vec<relink.model.Action>, move changes
     }
 }
 
-/// Selects the clip in Resolve's media pool; false when Resolve is unreachable or refused.
-priv fn show_in_pool(id: str) -> bool needs { std.sys.Host } {
+/// Shows the clip in Resolve's media pool; false when Resolve is unreachable or refused.
+priv fn show_in_pool(project: str, id: str) -> bool needs { std.sys.Host } {
     let .Ok(b) = relink.bridge.open() else { return false }
-    let reply = try relink.bridge.select(b, id)
+    let reply = try relink.bridge.select(b, project, id)
     reply.is_ok()
 }
 
@@ -174,6 +183,7 @@ pub fn explain(e: relink.bridge.BridgeError) -> str {
         .Rejected { code, hint } => match code {
             "not_connected" => "DaVinci Resolve läuft nicht, oder externes Scripting ist ausgeschaltet (Einstellungen → System → Allgemein →Externes Scripting)."
             "no_project" => "In DaVinci Resolve ist kein Projekt geöffnet."
+            "project_changed" => "In Resolve ist jetzt ein anderes Projekt offen. „Aktualisieren“ lädt dessen Clips; verknüpft wurde nichts."
             other => "Resolve meldet: $other. $hint"
         }
         .BadOutput { detail } => "Der Python-Adapter hat unerwartet geantwortet: $detail"
@@ -224,6 +234,14 @@ priv fn target_text(p: relink.matcher.Proposal, root: str, old: str) -> str {
     }
 }
 
+/// A button label for a remembered search folder: its own name, cut when long.
+priv fn recent_label(folder: str) -> str {
+    // A folder written with a separator at the end has its name in front of it.
+    let base = if folder.ends_with("/") || folder.ends_with("\\") { relink.names.parent(folder) } else { folder }
+    let name = relink.names.file_name(base)
+    if name.is_empty() { folder.clone() } else { tail(name, 24) }
+}
+
 /// A button label for a candidate file: its path from the search folder or the old folder.
 priv fn pick_label(root: str, old: str, path: str, n: u64) -> str {
     "${n}. ${tail(relative(root, old, path), 34)}"
@@ -266,6 +284,17 @@ pub fn draw(s: relink.app.State, mut v: ui.View<relink.app.Msg>) {
             v.text("fcount", index_text(s), muted)
             v.spacer("gap", .Fill, .Hug)
             v.field("query", "Filtern…", s.query.clone(), ui.FieldSpec { w: .Fixed { pt: 240.0 } }, { move text => .SetQuery(text) })
+        }
+        if !s.recent.is_empty() {
+            v.row("quick", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("qlabel", "Zuletzt:", muted)
+                for i in 0..s.recent.len() {
+                    let folder = s.recent[i].clone()
+                    // The active folder already stands in the line above.
+                    if folder == s.folder { continue }
+                    v.button("recent$i", recent_label(folder), .SetFolder(folder))
+                }
+            }
         }
         if s.phase is .Failed { text } {
             v.col("failure", ui.Box { style: card, gap: 8.0 }) { mut v =>
@@ -574,6 +603,8 @@ priv fn window_state() -> relink.app.State {
     s.project = "relink"
     s.pool_total = 5
     s.rows = rows
+    let recent: Vec<str> = ["/home/u/Videos/test2", "/home/u/Videos/Nikon_Test"]
+    s.recent = recent
     s
 }
 
@@ -605,6 +636,12 @@ test "the window shows what it will do" {
     assert w.a11y.speak(base.child("head").child("project")) == drawn("Projekt „relink“, text")
     assert w.a11y.speak(base.child("head").child("count")) == drawn("1 offline · 5 Clips, text")
     assert w.a11y.speak(base.child("bar").child("fpath")) == drawn("keiner – gesucht wird nur an den alten Speicherorten, text")
+    // The folders of earlier starts are one click away; labels are their own names.
+    let quick = base.child("quick")
+    assert w.a11y.speak(quick.child("qlabel")) == "Zuletzt:, text"
+    assert w.a11y.speak(quick.child("recent0")) == "test2, button"
+    assert w.a11y.speak(quick.child("recent1")) == "Nikon_Test, button"
+    assert recent_label("/") == "/" && recent_label("/home/u/Videos/test2/") == "test2"
     assert w.a11y.speak(table.child("thead").child("tc5")) == "Gefunden, text"
     assert w.a11y.speak(row.child("name")) == "DSC_1694.R3D, text"
     assert w.a11y.speak(row.child("found").child("ftext")) == drawn("→ test/DSC_1694.R3D, text")
