@@ -68,7 +68,9 @@ priv fn write(name: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 pub fn load() -> Settings needs { std.sys.Env, std.sys.Fs } {
     let .Some(dir) = state_dir() else { return Settings {} }
     let .Some(text) = read(std.path.join(dir, SETTINGS_FILE)) else { return Settings {} }
-    decode<Settings>(text) ?? Settings {}
+    let settings = decode<Settings>(text) ?? Settings {}
+    // A file from before remembered folders existed knows one folder: it belongs in the list.
+    remember(settings.folder.clone(), settings)
 }
 
 /// Remembers the settings for the next start; false when they could not be written.
@@ -150,6 +152,13 @@ test "remembered search folders: newest first, without doubles, at most four" {
     assert remember("", many.clone()) == many
     // A settings file from before there were remembered folders still reads.
     assert std.json.decode<Settings>(r#"{"folder":"/old"}"#)? == Settings { folder: "/old", recent: [] }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("RELINK_STATE_DIR", "/state/relink")
+        std.sys.Fs.make_dir_all("/state/relink")?
+        std.sys.write_text("/state/relink/settings.json", r#"{"folder":"/old"}"#)?
+        // Loading it puts the one folder it knows into the list.
+        assert load() == Settings { folder: "/old", recent: ["/old"] }
+    }
 }
 
 test "a broken settings file falls back to defaults" {
