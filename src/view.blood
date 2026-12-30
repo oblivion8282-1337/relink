@@ -1,0 +1,625 @@
+namespace relink.view
+
+/// The result of asking for a folder.
+@derive(Eq)
+pub enum Pick {
+    Chosen(str)
+    Cancelled
+    /// This desktop offers no folder dialog; the built-in browser takes over.
+    Unsupported
+}
+
+/// The window's title and size.
+pub const TITLE: str = "Relink"
+pub const WIDTH: f32 = 1000.0
+pub const HEIGHT: f32 = 640.0
+
+/// The state the window opens with: the project is read once and the folders are
+/// searched, so the first frame has content. `main` hosts the window itself: only it
+/// may provide the window service.
+pub fn initial() -> relink.app.State needs { std.sys.Host } {
+    let s = relink.app.State.new()
+    let _ = relink.app.reduce(mut s, .SetFolder(relink.store.load().folder))
+    let _ = relink.app.reduce(mut s, .Loaded(load()))
+    let roots = relink.app.roots_for(s)
+    let _ = relink.app.reduce(mut s, .Scanned(.Ok(relink.scan.scan(roots))))
+    s
+}
+
+/// Keeps the search folder for the next start. One that cannot be remembered costs a
+/// click then; that is not worth a message.
+priv fn remember(folder: str) needs { std.sys.Env, std.sys.Fs } {
+    let _ = relink.store.save(relink.store.Settings { folder: folder.clone() })
+}
+
+/// Runs what `reduce` decided; every result comes back as a message through `cmds`.
+pub fn on(mut s: relink.app.State, move msg: relink.app.Msg, move cmds: ui.Cmds<relink.app.Msg>) -> ui.Cmds<relink.app.Msg> needs { std.sys.Host, ui.desktop.Host } {
+    match msg {
+        .SetFolder(path) | .FolderPicked(.Some(path)) => remember(path)
+        .BrowserChoose => remember(s.browser.trim())
+        _ => ()
+    }
+    let work = relink.app.reduce(mut s, move msg)
+    for cmd in move work {
+        match cmd {
+            .LoadClips => cmds.send(.Loaded(load()))
+            .Scan(roots) => cmds.send(.Scanned(.Ok(relink.scan.scan(roots))))
+            .Apply { actions, changes, skipped } => cmds.send(.Applied(apply(s.project, move actions, move changes, skipped)))
+            .ShowInPool(id) => cmds.send(.Shown(show_in_pool(id)))
+            .ListDirs(path) => cmds.send(.BrowserDirs(list_dirs(path)))
+            .PickFolder => match pick_folder(s.folder) {
+                .Chosen(path) => cmds.send(.FolderPicked(.Some(path)))
+                .Cancelled => cmds.send(.FolderCancelled)
+                .Unsupported => cmds.send(.FolderPicked(.None))
+            }
+        }
+    }
+    move cmds
+}
+
+/// The project and its offline clips, or a message that says what is wrong.
+pub fn load() -> Result<relink.app.Snapshot, str> needs { std.sys.Host } {
+    let b = match relink.bridge.open() {
+        .Ok(b) => b
+        .Err(e) => return .Err(explain(e))
+    }
+    match try relink.bridge.list(b) {
+        .Err(e) => .Err(explain(e))
+        .Ok(reply) => {
+            let total = reply.clips.len()
+            match try relink.matcher.offline(move reply.clips) {
+                .Err(_) => .Err("Die Clips sind da, aber die Festplatte ließ sich nicht prüfen.")
+                .Ok(offline) => .Ok(relink.app.Snapshot { project: reply.project, total, offline: move offline })
+            }
+        }
+    }
+}
+
+/// Relinks, logs what Resolve did and reports it; a refused call is reported, not hidden.
+priv fn apply(project: str, move actions: Vec<relink.model.Action>, move changes: Vec<relink.plan.Change>, move skipped: Vec<relink.plan.Skipped>) -> Result<relink.app.Outcome, str> needs { std.sys.Host } {
+    let b = match relink.bridge.open() {
+        .Ok(b) => b
+        .Err(e) => return .Err(explain(e))
+    }
+    match try relink.bridge.apply(b, move actions) {
+        .Err(e) => .Err(explain(e))
+        .Ok(reply) => {
+            let refused: Vec<str> = []
+            for r in reply.results {
+                if !r.ok { refused.push(if r.path.is_empty() { r.kind.clone() } else { "${r.kind} ${r.path}" }) }
+            }
+            let relinked = relink.plan.accepted(move changes, reply.results)
+            let logged = relink.store.log(project, relinked.clone())
+            .Ok(relink.app.Outcome { changes: relinked, refused, skipped, logged })
+        }
+    }
+}
+
+/// Selects the clip in Resolve's media pool; false when Resolve is unreachable or refused.
+priv fn show_in_pool(id: str) -> bool needs { std.sys.Host } {
+    let .Ok(b) = relink.bridge.open() else { return false }
+    let reply = try relink.bridge.select(b, id)
+    reply.is_ok()
+}
+
+/// The desktop's folder dialog: the native one, then on Linux `zenity` or `kdialog`.
+priv fn pick_folder(start: str) -> Pick needs { std.sys.Host, ui.desktop.Host } {
+    let options = ui.desktop.OpenFileOptions {
+        title: .Some("Suchordner wählen"),
+        directory: if start.is_empty() { .None } else { .Some(start.clone()) },
+        can_choose_files: false,
+        can_choose_directories: true,
+    }
+    match try ui.desktop.open_files(options) {
+        .Ok(.Some(paths)) => if paths.len() > 0 { .Chosen(paths[0].clone()) } else { .Cancelled }
+        .Ok(.None) => .Cancelled
+        .Err(ui.desktop.Error.Unsupported) => linux_dialog(start)
+        .Err(_) => .Cancelled
+    }
+}
+
+priv fn linux_dialog(start: str) -> Pick needs { std.sys.Host } {
+    if std.sys.which("zenity", .BinaryOnly) is .Some(zenity) {
+        let cmd = std.sys.command(zenity)
+        std.sys.arg(mut cmd, "--file-selection")
+        std.sys.arg(mut cmd, "--directory")
+        std.sys.arg(mut cmd, "--title=Relink: Suchordner wählen")
+        return run_dialog(cmd)
+    }
+    if std.sys.which("kdialog", .BinaryOnly) is .Some(kdialog) {
+        let cmd = std.sys.command(kdialog)
+        std.sys.arg(mut cmd, "--getexistingdirectory")
+        std.sys.arg(mut cmd, if start.is_empty() { "/" } else { start })
+        return run_dialog(cmd)
+    }
+    .Unsupported
+}
+
+/// A dialog that exits with an error was cancelled (or could not open); one that prints
+/// a path was answered.
+priv fn run_dialog(cmd: std.sys.Command) -> Pick needs { std.sys.Process } {
+    try {
+        dialog_output(std.sys.Process.run(cmd)?)
+    } catch {
+        std.sys.Nonzero { .. } => .Cancelled
+        std.sys.IoError { .. } => .Unsupported
+    }
+}
+
+priv fn dialog_output(out: std.sys.Output) -> Pick {
+    let path = out.stdout.trim()
+    if path.is_empty() { .Cancelled } else { .Chosen(path.clone()) }
+}
+
+/// The folders inside `path`, by name; the home folder when `path` is empty. A folder
+/// that cannot be listed counts as one without subfolders.
+pub fn list_dirs(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let dir = if path.is_empty() { std.sys.Env.var("HOME") ?? "/" } else { path }
+    let out: Vec<str> = []
+    let listed: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => .None }
+    if listed is .Some(entries) {
+        for entry in entries {
+            if entry.kind is .Dir && !entry.hidden && !entry.name.starts_with(".") { out.push(entry.name.clone()) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// A bridge problem in words a user can act on.
+pub fn explain(e: relink.bridge.BridgeError) -> str {
+    match e {
+        .ScriptNotFound => "Der Python-Adapter resolve_bridge.py wurde nicht gefunden. Relink aus dem Projektordner starten oder RELINK_BRIDGE setzen."
+        .NoInterpreter => "Kein Python gefunden, das den Adapter ausführt. Python 3 installieren oder RELINK_PYTHON auf den Interpreter setzen."
+        .Rejected { code, hint } => match code {
+            "not_connected" => "DaVinci Resolve läuft nicht, oder externes Scripting ist ausgeschaltet (Einstellungen → System → Allgemein →Externes Scripting)."
+            "no_project" => "In DaVinci Resolve ist kein Projekt geöffnet."
+            other => "Resolve meldet: $other. $hint"
+        }
+        .BadOutput { detail } => "Der Python-Adapter hat unerwartet geantwortet: $detail"
+        .TimedOut => "Resolve hat eine Minute lang nicht geantwortet."
+        .Io { detail } => "Systemfehler: $detail"
+    }
+}
+
+/// The end of a path, for narrow columns; cut between characters, never inside one.
+priv fn tail(path: str, max: u64) -> str {
+    if path.len() <= max { return path.clone() }
+    let start = path.floor_char_boundary(path.len() - max)
+    "…${path[start..path.len()]}"
+}
+
+/// A path the way the table shows it: relative to the search folder when it lies inside
+/// it, else to the clip's old folder, else in full.
+pub fn relative(root: str, old: str, path: str) -> str {
+    let p = std.path.normalize(path)
+    let from_root = relative_to(root, p)
+    let from_old = relative_to(old, p)
+    if from_root is .Some(part) { return part }
+    if from_old is .Some(part) { return part }
+    p
+}
+
+/// `path` without the leading `base`, when it lies inside `base`.
+priv fn relative_to(base: str, path: str) -> Option<str> {
+    if base.is_empty() { return .None }
+    let b = std.path.normalize(base)
+    let prefix = if b.ends_with("/") { b.clone() } else { "$b/" }
+    if path.starts_with(prefix) { .Some(path[prefix.len()..path.len()].clone()) } else { .None }
+}
+
+/// What the search offers for a row; `old` is the clip's old folder.
+priv fn target_text(p: relink.matcher.Proposal, root: str, old: str) -> str {
+    match p.target {
+        .None => if p.hints.is_empty() { "nicht gefunden" } else { "nichts Gleichnamiges; ähnlich: ${relink.hint_text(p.hints.clone(), root, old)}" }
+        .Unique { path, same_name, .. } => {
+            let shown = relative(root, old, path)
+            if same_name { "→ $shown" } else { "→ $shown (Schreibweise anders)" }
+        }
+        .Sequence { path, same_name, .. } => {
+            let shown = relative(root, old, path)
+            if same_name { "→ $shown (Sequenz)" } else { "→ $shown (Sequenz, anderer Framebereich)" }
+        }
+        .Ambiguous { paths } => "${paths.len()} Treffer – bitte wählen"
+    }
+}
+
+/// A button label for a candidate file: its path from the search folder or the old folder.
+priv fn pick_label(root: str, old: str, path: str, n: u64) -> str {
+    "${n}. ${tail(relative(root, old, path), 34)}"
+}
+
+/// The button names what it will do; without a target it stays plain.
+priv fn relink_label(s: relink.app.State) -> str {
+    let n = relink.app.relinkable(s)
+    if n == 0 { "Verknüpfen" } else if n == 1 { "1 Clip verknüpfen" } else { "$n Clips verknüpfen" }
+}
+
+const COLS: [ui.GridTrack; 5] = [
+    .Fixed { pt: 30.0 }, .Fixed { pt: 230.0 }, .Fixed { pt: 110.0 }, .Fr { n: 1.0 }, .Fr { n: 1.3 },
+]
+
+pub fn draw(s: relink.app.State, mut v: ui.View<relink.app.Msg>) {
+    let t = ui.Theme.dark()
+    let theme: ui.tokens.Theme = .Dark
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) })
+    let muted = v.style(ui.Style { color: .Some(t.muted) })
+    let strong = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM) })
+    let card = v.style(ui.Style { radius: 10.0, corners: .Squircle, bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), clip_children: true })
+    let cell = v.style(ui.Style { pad: ui.Insets.all(6.0) })
+    let head = v.style(ui.Style { pad: ui.Insets.all(6.0), color: .Some(t.muted) })
+
+    v.stack("all", ui.Box { h: .Fill }) { mut v =>
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("title", "Relink", title)
+            v.text("project", phase_text(s), muted)
+            v.space()
+            v.text("count", "${s.rows.len()} offline · ${s.pool_total} Clips", muted)
+            v.button("refresh", "Aktualisieren", .Refresh)
+        }
+        v.row("bar", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("flabel", "Suchordner", muted)
+            v.text("fpath", folder_text(s), muted)
+            v.button("pick", "Wählen…", .PickFolder)
+            v.text("fcount", index_text(s), muted)
+            v.spacer("gap", .Fill, .Hug)
+            v.field("query", "Filtern…", s.query.clone(), ui.FieldSpec { w: .Fixed { pt: 240.0 } }, { move text => .SetQuery(text) })
+        }
+        if s.phase is .Failed { text } {
+            v.col("failure", ui.Box { style: card, gap: 8.0 }) { mut v =>
+                v.text("ftext", text, strong)
+                v.button("retry", "Erneut versuchen", .Refresh)
+            }
+        } else {
+            v.col("table", ui.Box { h: .Fill, style: card }) { mut v =>
+                v.grid("thead", ui.Box { gap: 12.0, style: head }, COLS) { mut v =>
+                    if s.rows.is_empty() {
+                        v.text("tc1", "", muted)
+                    } else {
+                        // Selects every row, or takes every row out when all are selected.
+                        ui.kit.checkbox(mut v, "checkall", "", if s.unchecked.is_empty() { .Checked } else { .Unchecked }, .ToggleAll, theme)
+                    }
+                    v.text("tc2", "Clip", muted)
+                    v.text("tc3", "Typ", muted)
+                    v.text("tc4", "Alter Ordner", muted)
+                    v.text("tc5", "Gefunden", muted)
+                }
+                if s.rows.is_empty() {
+                    ui.kit.empty_state(mut v, "empty", "✓", "Keine Clips fehlen", "Alle Dateien des Projekts sind auf der Platte.", "Erneut prüfen", theme, .Some(.Refresh))
+                } else {
+                    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+                        let shown = relink.app.visible(s)
+                        for i in move shown {
+                            let row = s.rows[i]
+                            let id = row.clip.media_id.clone()
+                            let checked = !s.unchecked.contains(row.clip.media_id.clone())
+                            let old = relink.names.parent(row.clip.file_path)
+                            v.grid("row$i", ui.Box { align: .Center, gap: 12.0, style: cell }, COLS) { mut v =>
+                                ui.kit.checkbox(mut v, "check", "", if checked { .Checked } else { .Unchecked }, .Toggle(id.clone()), theme)
+                                v.text("name", row.clip.name.clone(), strong)
+                                v.text("kind", row.clip.kind.clone(), muted)
+                                v.text("old", tail(old.clone(), 44), muted)
+                                v.col("found", ui.Box { gap: 4.0 }) { mut v =>
+                                    v.text("ftext", target_text(row.proposal, s.folder, old.clone()), muted)
+                                    match row.proposal.target {
+                                        .Ambiguous { paths } => {
+                                            v.row("picks", ui.Box { gap: 6.0 }) { mut v =>
+                                                for j in 0..paths.len() {
+                                                    v.button("use$j", pick_label(s.folder, old.clone(), paths[j].clone(), j + 1), .Use(id.clone(), paths[j].clone()))
+                                                }
+                                            }
+                                        }
+                                        .None => {
+                                            let hints = row.proposal.hints.clone()
+                                            v.row("picks", ui.Box { gap: 6.0 }) { mut v =>
+                                                for h in 0..hints.len() {
+                                                    v.button("hint$h", pick_label(s.folder, old.clone(), hints[h].path.clone(), h + 1), .Use(id.clone(), hints[h].path.clone()))
+                                                }
+                                            }
+                                        }
+                                        _ => ()
+                                    }
+                                }
+                            }
+                            v.on_click(.Show(id))
+                        }
+                    }
+                }
+            }
+        }
+        v.col("details", ui.Box { style: card, gap: 4.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            details(s, mut v, strong, muted)
+        }
+        v.row("foot", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("notice", s.notice.clone(), strong)
+            v.space()
+            v.button("relink", relink_label(s), .Relink)
+        }
+    }
+    if s.picker {
+        let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55)) })
+        let panel = v.style(ui.Style { bg: .Some(t.bg), radius: 12.0, pad: ui.Insets.all(16.0), border_w: 1.0, border: .Some(t.border) })
+        v.col("picker", ui.Box { style: scrim, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { style: panel, w: .Fixed { pt: 600.0 }, gap: 8.0 }) { mut v =>
+                v.text("ptitle", "Suchordner wählen", title)
+                v.row("bpath", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.button("up", "↑", .BrowserUp)
+                    v.field("bpath", "Pfad", s.browser.clone(), ui.FieldSpec { w: .Fill }, { move text => .BrowserPath(text) })
+                }
+                let dirs = s.dirs.clone()
+                v.scroll("bdirs", ui.Box { h: .Fixed { pt: 280.0 }, style: card }) { mut v =>
+                    if dirs.is_empty() {
+                        v.text("bnone", "Keine Unterordner, oder der Ordner existiert nicht.", muted)
+                    }
+                    for d in move dirs {
+                        v.text("dir$d", "📁 $d", strong)
+                        v.on_click(.BrowserOpen(d.clone()))
+                    }
+                }
+                v.row("bfoot", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.space()
+                    v.button("bcancel", "Abbrechen", .BrowserCancel)
+                    v.button("bchoose", "Diesen Ordner durchsuchen", .BrowserChoose)
+                }
+            }
+        }
+    }
+    }
+}
+
+priv fn phase_text(s: relink.app.State) -> str {
+    match s.phase {
+        .Connecting => "verbinde mit Resolve…"
+        .Failed { .. } => "nicht verbunden"
+        .Ready => "Projekt „${s.project}“"
+    }
+}
+
+priv fn folder_text(s: relink.app.State) -> str {
+    if s.folder.is_empty() { "keiner – gesucht wird nur an den alten Speicherorten" } else { tail(s.folder, 64) }
+}
+
+priv fn index_text(s: relink.app.State) -> str {
+    match s.index {
+        .None => ""
+        .Some(index) => "(${index.count()} Dateien, ${index.dirs_seen} Ordner durchsucht)"
+    }
+}
+
+priv fn details(s: relink.app.State, mut v: ui.View<relink.app.Msg>, strong: ui.StyleId, muted: ui.StyleId) {
+    let row = detail_row(s)
+    if row is .None {
+        v.text("hint", "Ein Clip in der Liste zeigt hier seine Details.", muted)
+        return
+    }
+    let .Some(r) = row else { return }
+    let c = r.clip
+    v.row("d1", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+        v.text("dname", c.name.clone(), strong)
+        v.text("dkind", "${c.kind} · ${c.resolution} · ${c.fps} fps · ${c.duration} · Media-Pool: ${pool_folder(c.folder.clone())}", muted)
+        v.space()
+        v.button("show", "Im Media Pool zeigen", .ShowInPool(c.media_id.clone()))
+    }
+    v.text("dold", "Alt: ${c.file_path}", muted)
+    let old = relink.names.parent(c.file_path)
+    v.text("dnew", "Neu: ${target_text(r.proposal, s.folder, old)}", muted)
+    if !r.proposal.hints.is_empty() {
+        v.text("dhint", "Ähnliche Dateien: ${relink.hint_text(r.proposal.hints.clone(), s.folder, old)}", muted)
+    }
+}
+
+priv fn pool_folder(move folder: str) -> str {
+    if folder.is_empty() { "Wurzel" } else { folder }
+}
+
+priv fn detail_row(s: relink.app.State) -> Option<relink.app.Row> {
+    for row in s.rows {
+        if row.clip.media_id == s.detail { return .Some(row.clone()) }
+    }
+    .None
+}
+
+test "long paths are cut at a character" {
+    assert tail("/media/short.mp4", 48) == "/media/short.mp4"
+    assert tail("/home/michael/Videos/Nikon_Test/DSC_1694.R3D", 12) == "…DSC_1694.R3D"
+    // Cuts never split a character: the last 6 bytes of "…e/Ä.mp4" start at "Ä".
+    assert tail("/ordner/Größe/Ä.mp4", 6) == "…Ä.mp4"
+    assert tail("/a/Ä.mp4", 5) == "…Ä.mp4"
+}
+
+test "bridge problems are explained" {
+    assert explain(.ScriptNotFound).contains("resolve_bridge.py")
+    assert explain(.Rejected { code: "not_connected", hint: "" }).contains("externes Scripting")
+    assert explain(.Rejected { code: "weird", hint: "mehr" }) == "Resolve meldet: weird. mehr"
+    assert explain(.TimedOut).contains("nicht geantwortet")
+    assert dialog_output(std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "" }) == .Cancelled
+    assert dialog_output(std.sys.Output { status: .Code { code: 0 }, stdout: "/media/Day 1\n", stderr: "" }) == .Chosen("/media/Day 1")
+}
+
+test "folder listings come back sorted, hidden ones left out" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/b")?
+        std.sys.Fs.make_dir_all("/home/u/a")?
+        std.sys.Fs.make_dir_all("/home/u/.git")?
+        std.sys.write_text("/home/u/x.txt", "x")?
+        assert list_dirs("") == ["a", "b"]
+        assert list_dirs("/home/u") == ["a", "b"]
+        assert list_dirs("/nowhere").is_empty()
+    }
+}
+
+test "targets read relative to the search folder" {
+    assert relative("/media", "/old", "/media/Day1/A001.mp4") == "Day1/A001.mp4"
+    assert relative("/media/", "/old", "/media/Day1/A001.mp4") == "Day1/A001.mp4"
+    assert relative("", "/old", "/other/A001.mp4") == "/other/A001.mp4"
+    // Outside the search folder a path counts from the clip's old folder.
+    assert relative("/media", "/home/u/Videos/Nikon_Test", "/home/u/Videos/Nikon_Test/test/DSC_1694.R3D") == "test/DSC_1694.R3D"
+    assert relative("", "/home/u/Videos/Nikon_Test", "/home/u/Videos/test2/DSC_1694.R3D") == "/home/u/Videos/test2/DSC_1694.R3D"
+    assert relative("/home/u/Videos/Nikon_Test", "/home/u/Videos/Nikon_Test", "/home/u/Videos/Nikon_Test/test/DSC_1694.R3D") == "test/DSC_1694.R3D"
+    let none = relink.matcher.Proposal { target: .None, hints: [] }
+    assert target_text(none, "/media", "/old") == "nicht gefunden"
+    let hinted = relink.matcher.Proposal { target: .None, hints: [relink.matcher.Hint { path: "/n/b.mov", score: 100 }] }
+    assert target_text(hinted, "/media", "/old") == "nichts Gleichnamiges; ähnlich: /n/b.mov (100 %)"
+    // Inside the search folder the hint reads the same way as its button.
+    let inside = relink.matcher.Proposal { target: .None, hints: [relink.matcher.Hint { path: "/media/Day1/b.mov", score: 100 }] }
+    assert target_text(inside, "/media", "/old") == "nichts Gleichnamiges; ähnlich: Day1/b.mov (100 %)"
+    let found = relink.matcher.Proposal { target: .Unique { path: "/media/Day1/A001.mp4", folder: "/media/Day1", same_name: true }, hints: [] }
+    assert target_text(found, "/media", "/old") == "→ Day1/A001.mp4"
+    let moved = relink.matcher.Proposal { target: .Unique { path: "/home/u/Videos/Nikon_Test/test/DSC_1694.R3D", folder: "/home/u/Videos/Nikon_Test/test", same_name: true }, hints: [] }
+    assert target_text(moved, "", "/home/u/Videos/Nikon_Test") == "→ test/DSC_1694.R3D"
+    let many = relink.matcher.Proposal { target: .Ambiguous { paths: ["/media/x/a.mp4", "/media/y/a.mp4"] }, hints: [] }
+    assert target_text(many, "/media", "/old") == "2 Treffer – bitte wählen"
+    assert pick_label("/media", "/old", "/media/x/a.mp4", 2) == "2. x/a.mp4"
+}
+
+test "the button names what it will do" {
+    let s = relink.app.State.new()
+    assert relink_label(s) == "Verknüpfen"
+    let found = relink.app.Row {
+        clip: relink.model.Clip {
+            media_id: "1", name: "a.mp4", folder: "", file_path: "/old/a.mp4", file_name: "a.mp4", online: "Online",
+            kind: "Video", duration: "", fps: 0.0, resolution: "", frames: "",
+        },
+        proposal: relink.matcher.Proposal { target: .Unique { path: "/n/a.mp4", folder: "/n", same_name: true }, hints: [] },
+    }
+    let lost = relink.app.Row {
+        clip: relink.model.Clip {
+            media_id: "2", name: "b.mp4", folder: "", file_path: "/old/b.mp4", file_name: "b.mp4", online: "Online",
+            kind: "Video", duration: "", fps: 0.0, resolution: "", frames: "",
+        },
+        proposal: relink.matcher.Proposal { target: .None, hints: [] },
+    }
+    let rows: Vec<relink.app.Row> = [found, lost]
+    s.rows = rows
+    assert relink_label(s) == "1 Clip verknüpfen"
+    // A file the user chose counts; an unchecked row does not.
+    s.chosen.insert("2", "/n/b_neu.mp4")
+    s.unchecked.insert("1")
+    assert relink_label(s) == "1 Clip verknüpfen"
+}
+
+/// The message `on` queued, if any; tests feed it back in the way the window loop does.
+priv fn queued(move cmds: ui.Cmds<relink.app.Msg>) -> Option<relink.app.Msg> {
+    if cmds.pop() is .Some(.Send { msg }) { .Some(msg) } else { .None }
+}
+
+/// Live check of the window's message handling against the running Resolve, from the
+/// first search to the reload after relinking one clip. It changes the open project, so
+/// it runs only with RELINK_LIVE=1; RELINK_LIVE_FOLDER adds a search folder.
+test "live: messages search, pick, relink and reload through the window code" {
+    provide { std.sys.Host, ui.desktop.Host.Memory } {
+        if std.sys.Env.var("RELINK_LIVE") is .None { return }
+        let s = initial()
+        assert s.phase == .Ready && s.index is .Some(_)
+        // Pick the row to relink: the first that offers a choice (a hint, or one of
+        // several same-named files) takes its first candidate; failing that, the first
+        // plain match. No row to relink is fine.
+        let picked: Option<(u64, Option<str>)> = .None
+        let i: u64 = 0
+        while i < s.rows.len() && picked is .None {
+            let p = s.rows[i].proposal
+            if p.hints.len() > 0 {
+                picked = .Some((i, .Some(p.hints[0].path.clone())))
+            } else if p.target is .Ambiguous { paths } && paths.len() > 0 {
+                picked = .Some((i, .Some(paths[0].clone())))
+            }
+            i += 1
+        }
+        for j in 0..s.rows.len() {
+            if picked is .None && relink.matcher.settled(s.rows[j].proposal.target) { picked = .Some((j, .None)) }
+        }
+        let .Some((i, choice)) = picked else { return }
+        let before = s.rows.len()
+        let id = s.rows[i].clip.media_id.clone()
+        if choice is .Some(path) {
+            let _ = on(mut s, .Use(id.clone(), path.clone()), move ui.Cmds.new<relink.app.Msg>())
+        }
+        // Only this row stays selected, so exactly one clip changes.
+        for j in 0..s.rows.len() {
+            if j != i { let _ = on(mut s, .Toggle(s.rows[j].clip.media_id.clone()), move ui.Cmds.new<relink.app.Msg>()) }
+        }
+        assert relink.app.relinkable(s) == 1
+        let cmds = on(mut s, .Relink, move ui.Cmds.new<relink.app.Msg>())
+        assert s.busy
+        let .Some(applied) = queued(move cmds) else { assert false }
+        let cmds = on(mut s, move applied, move ui.Cmds.new<relink.app.Msg>())
+        assert !s.busy && s.notice.contains("1 Clip verknüpft")
+        // `on` read the project again; the result comes back as the next message, and
+        // loading asks for the folders to be searched once more.
+        let .Some(loaded) = queued(move cmds) else { assert false }
+        let cmds = on(mut s, move loaded, move ui.Cmds.new<relink.app.Msg>())
+        assert s.rows.len() == before - 1
+        for row in s.rows { assert row.clip.media_id != id }
+        let .Some(scanned) = queued(move cmds) else { assert false }
+        let _ = on(mut s, move scanned, move ui.Cmds.new<relink.app.Msg>())
+        assert s.index is .Some(_)
+    }
+}
+
+/// One offline clip whose file was moved into a subfolder of its old folder, found there.
+priv fn window_state() -> relink.app.State {
+    let clip = relink.model.Clip {
+        media_id: "1", name: "DSC_1694.R3D", folder: "", file_path: "/home/u/Videos/Nikon_Test/DSC_1694.R3D", file_name: "DSC_1694.R3D",
+        online: "Online", kind: "Video + Audio", duration: "", fps: 0.0, resolution: "", frames: "",
+    }
+    let proposal = relink.matcher.Proposal {
+        target: .Unique { path: "/home/u/Videos/Nikon_Test/test/DSC_1694.R3D", folder: "/home/u/Videos/Nikon_Test/test", same_name: true }, hints: [],
+    }
+    let rows: Vec<relink.app.Row> = [relink.app.Row { clip, proposal }]
+    let s = relink.app.State.new()
+    s.phase = .Ready
+    s.project = "relink"
+    s.pool_total = 5
+    s.rows = rows
+    s
+}
+
+/// What the headless window makes of `text`: its stand-in for fonts shows every byte
+/// outside ASCII as `?`, so expectations go through here.
+priv fn drawn(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 0x80u8 { out.push(text[i..(i + 1)].clone()) } else { out.push("?") }
+    }
+    out
+}
+
+/// The window drawn without a screen, read back through its accessibility tree: the
+/// button says what it will do, every row is selected, a file found in a subfolder of
+/// its old folder reads from there, and the notice is on the window.
+test "the window shows what it will do" {
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<relink.app.Msg>(64, WIDTH, HEIGHT)
+    let s = window_state()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let base = ui.key("all").child("root")
+    let table = base.child("table")
+    let row = table.child("rows").child("row0")
+    let checkall = table.child("thead").child("checkall").child("action")
+    let check = row.child("check").child("action")
+    let button = base.child("foot").child("relink")
+    assert w.a11y.speak(base.child("head").child("project")) == drawn("Projekt „relink“, text")
+    assert w.a11y.speak(base.child("head").child("count")) == drawn("1 offline · 5 Clips, text")
+    assert w.a11y.speak(base.child("bar").child("fpath")) == drawn("keiner – gesucht wird nur an den alten Speicherorten, text")
+    assert w.a11y.speak(table.child("thead").child("tc5")) == "Gefunden, text"
+    assert w.a11y.speak(row.child("name")) == "DSC_1694.R3D, text"
+    assert w.a11y.speak(row.child("found").child("ftext")) == drawn("→ test/DSC_1694.R3D, text")
+    // Every row is selected by default, and the button names what it will do.
+    assert w.a11y.speak(checkall) == "switch, checked"
+    assert w.a11y.speak(check) == "switch, checked"
+    assert w.a11y.speak(button) == drawn("1 Clip verknüpfen, button")
+    // A row taken out is no longer counted, and a message shows in the footer.
+    s.unchecked.insert("1")
+    s.notice = "Nichts ausgewählt – zum Verknüpfen die Zeilen ankreuzen."
+    // The scene draws again only when told that the state changed.
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w.a11y.speak(check) == "switch"
+    assert w.a11y.speak(checkall) == "switch"
+    assert w.a11y.speak(button) == drawn("Verknüpfen, button")
+    assert w.a11y.speak(base.child("foot").child("notice")) == drawn("Nichts ausgewählt – zum Verknüpfen die Zeilen ankreuzen., text")
+}

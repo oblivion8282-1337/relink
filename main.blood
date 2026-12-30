@@ -1,0 +1,335 @@
+namespace relink
+
+const USAGE: str = """
+Relink – Medien in DaVinci Resolve wieder verknüpfen
+
+  relink                       Fenster öffnen
+  relink ping                  Verbindung zu Resolve prüfen
+  relink list [--offline]      Clips des offenen Projekts auflisten
+  relink match [ORDNER]        Fehlende Clips suchen: im ORDNER und dort, wo sie zuletzt lagen
+  relink apply [ORDNER]        Eindeutige Treffer verknüpfen (--dry-run: nur zeigen)
+  relink log                   Undo-Log zeigen: wann welcher Clip womit verknüpft wurde
+  relink bridge                Python und Adapter anzeigen
+"""
+
+/// What the user asked for on the command line; without arguments the window opens.
+@derive(Eq)
+pub enum Cmd {
+    Window
+    Ping
+    List { offline_only: bool }
+    Match { folder: str }
+    Apply { folder: str, dry_run: bool }
+    Log
+    Bridge
+    Usage { text: str }
+}
+
+pub fn parse_args(args: Vec<str>) -> Cmd {
+    let first = args.get_cloned(0) ?? ""
+    // The folder is the first argument after the command that is not an option.
+    let folder = ""
+    for i in 1..args.len() {
+        let arg = args[i].clone()
+        if !arg.starts_with("--") {
+            folder = arg
+            break
+        }
+    }
+    match first {
+        "" => .Window
+        "ping" => .Ping
+        "log" => .Log
+        "bridge" => .Bridge
+        "list" => .List { offline_only: args.contains("--offline") }
+        "match" => .Match { folder }
+        "apply" => .Apply { folder, dry_run: args.contains("--dry-run") }
+        other => .Usage { text: other }
+    }
+}
+
+/// Prints a bridge problem the way a user can act on it.
+pub fn report(e: relink.bridge.BridgeError) -> u8 needs { std.sys.Stdio } {
+    let hint = if e is .Rejected { hint, .. } { "\nHinweis: $hint" } else { "" }
+    std.sys.Stdio.eprintln("Relink: $e$hint")
+    1
+}
+
+/// The bridge, or the exit code that reports why there is none.
+priv fn connect() -> Result<relink.bridge.Bridge, u8> needs { std.sys.Host } {
+    match relink.bridge.open() {
+        .Ok(b) => .Ok(b)
+        .Err(e) => .Err(report(e))
+    }
+}
+
+/// The open project's clips, or the exit code that reports why there are none.
+priv fn clips_of(b: relink.bridge.Bridge) -> Result<(str, Vec<relink.model.Clip>), u8> needs { std.sys.Host } {
+    match try relink.bridge.list(b) {
+        .Ok(reply) => .Ok((reply.project, move reply.clips))
+        .Err(e) => .Err(report(e))
+    }
+}
+
+pub fn ping_cmd() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = match connect() {
+        .Ok(b) => b
+        .Err(code) => return code
+    }
+    std.sys.Stdio.write_out("${b.product} ${b.version}\nPython:  ${b.python}\nAdapter: ${b.script}\n")?
+    0
+}
+
+pub fn bridge_cmd() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = match connect() {
+        .Ok(b) => b
+        .Err(code) => return code
+    }
+    std.sys.Stdio.write_out("Python:  ${b.python}\nAdapter: ${b.script}\n")?
+    0
+}
+
+/// One line per clip; `missing` marks files that are not on disk.
+pub fn clip_line(clip: relink.model.Clip, missing: bool) -> str {
+    let mark = if missing { "  FEHLT" } else { "" }
+    let folder = if clip.folder.is_empty() { "-" } else { clip.folder }
+    "[${clip.kind}] ${clip.name}  |  ${folder}  |  ${clip.file_path}$mark"
+}
+
+pub fn list_cmd(offline_only: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = match connect() {
+        .Ok(b) => b
+        .Err(code) => return code
+    }
+    let (project, clips) = match clips_of(b) {
+        .Ok(found) => found
+        .Err(code) => return code
+    }
+    let total = clips.len()
+    let shown: u64 = 0
+    let missing_count: u64 = 0
+    let out: Vec<str> = []
+    for clip in clips {
+        if clip.file_path.is_empty() { continue }
+        let gone = !relink.matcher.on_disk(clip)?
+        if gone { missing_count += 1 }
+        if offline_only && !gone { continue }
+        shown += 1
+        out.push(clip_line(clip, gone))
+    }
+    let only = if offline_only { " (nur fehlende)" } else { "" }
+    std.sys.Stdio.write_out("Projekt $project: $shown von $total Clips$only, $missing_count fehlen auf der Platte\n")?
+    for line in move out { std.sys.Stdio.write_out("$line\n")? }
+    0
+}
+
+/// What the search found for one clip, in words.
+pub fn describe(target: relink.matcher.Target) -> str {
+    match target {
+        .None => "nichts gefunden"
+        .Unique { path, same_name, .. } => if same_name { "→ $path" } else { "→ $path (Schreibweise anders)" }
+        .Sequence { path, same_name, .. } => {
+            if same_name { "→ $path (Sequenz)" } else { "→ $path (Sequenz, anderer Framebereich)" }
+        }
+        .Ambiguous { paths } => "${paths.len()} Treffer: ${std.text.join(paths, " | ")}"
+    }
+}
+
+/// The similar files as a list for display; a path inside `root` or `old` is shown
+/// relative to it.
+pub fn hint_text(move hints: Vec<relink.matcher.Hint>, root: str, old: str) -> str {
+    let parts: Vec<str> = []
+    for hint in move hints { parts.push("${relink.view.relative(root, old, hint.path)} (${hint.score} %)") }
+    std.text.join(parts, ", ")
+}
+
+/// The offline clips and what the folder offers for each of them.
+pub struct Survey {
+    pub project: str
+    pub missing: Vec<relink.model.Clip>
+    pub index: relink.scan.Index
+    pub proposals: Vec<relink.matcher.Proposal>
+}
+
+pub fn survey(b: relink.bridge.Bridge, folder: str) -> Result<Survey, u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    let (project, clips) = match clips_of(b) {
+        .Ok(found) => found
+        .Err(code) => return .Err(code)
+    }
+    let missing = relink.matcher.offline(move clips)?
+    // The search folder, then the folders the missing files last lay in: files that
+    // were moved into a subfolder turn up there without any folder being given.
+    let roots: Vec<str> = []
+    if !folder.is_empty() { roots.push(folder.clone()) }
+    for clip in missing {
+        let old = relink.names.parent(clip.file_path)
+        if old.is_empty() || relink.names.includes(roots, old) { continue }
+        roots.push(old)
+    }
+    let index = relink.scan.scan(roots)
+    let proposals: Vec<relink.matcher.Proposal> = []
+    for clip in missing { proposals.push(relink.matcher.propose(clip, index)) }
+    .Ok(Survey { project, missing, index, proposals })
+}
+
+pub fn match_cmd(folder: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = match connect() {
+        .Ok(b) => b
+        .Err(code) => return code
+    }
+    let s = match survey(b, folder)? {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let unreadable = if s.index.unreadable.is_empty() { "" } else { ", ${s.index.unreadable.len()} Ordner unlesbar" }
+    std.sys.Stdio.write_out(
+        "Projekt ${s.project}: ${s.missing.len()} Clips fehlen auf der Platte.\nGesucht in ${s.index.count()} Einträgen aus ${s.index.dirs_seen} Ordnern$unreadable, ab:\n",
+    )?
+    for root in s.index.roots { std.sys.Stdio.write_out("• $root\n")? }
+    for i in 0..s.missing.len() {
+        let clip = s.missing[i]
+        let p = s.proposals[i]
+        let hints = if p.hints.is_empty() { "" } else { "   ähnlich: ${hint_text(p.hints.clone(), folder, relink.names.parent(clip.file_path))}" }
+        std.sys.Stdio.write_out("  ${clip.name}\n      ${describe(p.target)}$hints\n")?
+    }
+    0
+}
+
+/// Relinks every offline clip the search settles on its own; the others are listed.
+pub fn apply_cmd(folder: str, dry_run: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = match connect() {
+        .Ok(b) => b
+        .Err(code) => return code
+    }
+    let s = match survey(b, folder)? {
+        .Ok(s) => s
+        .Err(code) => return code
+    }
+    let project = s.project.clone()
+    let all = Set.new<str>()
+    for clip in s.missing { all.insert(clip.media_id.clone()) }
+    let plan = relink.plan.build(move s.missing, all, Map.new<str, str>(), s.index)
+    for step in plan.steps { std.sys.Stdio.write_out("  $step\n")? }
+    for left in plan.skipped { std.sys.Stdio.write_out("  übrig: ${left.name} (${left.reason})\n")? }
+    if plan.steps.is_empty() {
+        std.sys.Stdio.write_out("Nichts zu verknüpfen.\n")?
+        return 0
+    }
+    if dry_run {
+        std.sys.Stdio.write_out("Trockenlauf: ${plan.steps.len()} Aufrufe, nichts geändert.\n")?
+        return 0
+    }
+    let actions = relink.plan.to_actions(move plan.steps)
+    let reply = match try relink.bridge.apply(b, actions) {
+        .Ok(reply) => reply
+        .Err(e) => return report(e)
+    }
+    let done = relink.plan.accepted(plan.changes.clone(), reply.results.clone())
+    let ok: u64 = 0
+    let failed: Vec<str> = []
+    for r in reply.results {
+        if r.ok {
+            ok += 1
+        } else {
+            failed.push("${r.kind} ${r.media_id}${r.path} (${r.error ?? "?"})")
+        }
+    }
+    std.sys.Stdio.write_out("${ok} Aufrufe erfolgreich, ${failed.len()} fehlgeschlagen; ${done.len()} Clips verknüpft.\n")?
+    for line in move failed { std.sys.Stdio.eprintln("  $line\n") }
+    if !relink.store.log(project, done) {
+        std.sys.Stdio.eprintln("Das Undo-Log konnte nicht geschrieben werden.\n")
+    }
+    let (_, clips) = match clips_of(b) {
+        .Ok(found) => found
+        .Err(code) => return code
+    }
+    let still = relink.matcher.offline(move clips)?.len()
+    std.sys.Stdio.write_out("Projekt $project: danach fehlen noch $still Clips.\n")?
+    if still == 0 { 0 } else { 1 }
+}
+
+/// The undo log as terminal text, newest run last.
+pub fn log_text(move entries: Vec<relink.store.LogEntry>) -> str {
+    if entries.is_empty() { return "Das Undo-Log ist leer.\n" }
+    let out = ""
+    for entry in move entries {
+        out.push("${entry.at} · Projekt ${entry.project}: ${entry.changes.len()} Clip(s)\n")
+        for change in entry.changes {
+            out.push("  ${change.name}\n     alt:  ${change.old_path}\n     neu:  ${change.new_path}\n")
+        }
+    }
+    out
+}
+
+/// Shows what the tool relinked so far; to undo, point the clips at the old paths again.
+pub fn log_cmd() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    match relink.store.state_dir() {
+        .Some(dir) => std.sys.Stdio.write_out("Undo-Log in $dir\n")?
+        .None => std.sys.Stdio.eprintln("Kein Ordner für Einstellungen gefunden.\n")
+    }
+    std.sys.Stdio.write_out(log_text(relink.store.log_entries()))?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    match parse_args(std.os.args()) {
+        // The window loop calls the closure for every message; it provides the services
+        // itself, because a closure handed to another package cannot take them from here.
+        .Window => provide { ui.WindowHost, std.sys.Host } {
+            ui.run(
+                relink.view.TITLE, relink.view.WIDTH, relink.view.HEIGHT, relink.view.initial(), relink.view.draw,
+                { mut s, move msg, move cmds =>
+                    provide { ui.desktop.Host.Live, ui.desktop.DesktopSys } { relink.view.on(mut s, move msg, move cmds) }
+                },
+            )
+        }
+        .Ping => ping_cmd()?
+        .Bridge => bridge_cmd()?
+        .List { offline_only } => list_cmd(offline_only)?
+        .Match { folder } => match_cmd(folder)?
+        .Apply { folder, dry_run } => apply_cmd(folder, dry_run)?
+        .Log => log_cmd()?
+        .Usage { text } => {
+            std.sys.Stdio.eprintln("Unbekannter Befehl: $text\n")
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+    }
+}
+
+test "arguments pick a command" {
+    assert parse_args([]) == .Window
+    assert parse_args(["ping"]) == .Ping
+    assert parse_args(["log"]) == .Log
+    assert parse_args(["list", "--offline"]) == .List { offline_only: true }
+    assert parse_args(["list"]) == .List { offline_only: false }
+    assert parse_args(["match", "/media"]) == .Match { folder: "/media" }
+    assert parse_args(["apply", "/media", "--dry-run"]) == .Apply { folder: "/media", dry_run: true }
+    assert parse_args(["apply", "/media"]) == .Apply { folder: "/media", dry_run: false }
+    assert parse_args(["match"]) == .Match { folder: "" }
+    assert parse_args(["apply", "--dry-run"]) == .Apply { folder: "", dry_run: true }
+    assert parse_args(["apply", "--dry-run", "/media"]) == .Apply { folder: "/media", dry_run: true }
+    assert parse_args(["help"]) == .Usage { text: "help" }
+}
+
+test "the undo log reads as text" {
+    assert log_text([]) == "Das Undo-Log ist leer.\n"
+    let entries: Vec<relink.store.LogEntry> = [relink.store.LogEntry {
+        at: "2026-12-30T17:05:49Z", project: "relink",
+        changes: [relink.plan.Change { media_id: "a", name: "A.mp4", old_path: "/old/A.mp4", new_path: "/new/A.mp4" }],
+    }]
+    let text = log_text(move entries)
+    assert text.contains("2026-12-30T17:05:49Z · Projekt relink: 1 Clip(s)\n  A.mp4\n")
+    assert text.contains("     alt:  /old/A.mp4\n     neu:  /new/A.mp4\n")
+}
+
+test "targets and hints read as text" {
+    assert describe(.None) == "nichts gefunden"
+    assert describe(.Unique { path: "/n/a.mp4", folder: "/n", same_name: true }) == "→ /n/a.mp4"
+    assert describe(.Unique { path: "/n/a.mp4", folder: "/n", same_name: false }) == "→ /n/a.mp4 (Schreibweise anders)"
+    assert describe(.Ambiguous { paths: ["/x/a.mp4", "/y/a.mp4"] }) == "2 Treffer: /x/a.mp4 | /y/a.mp4"
+    assert hint_text([], "", "") == ""
+    assert hint_text([relink.matcher.Hint { path: "/n/b.mov", score: 100 }], "", "") == "/n/b.mov (100 %)"
+    assert hint_text([relink.matcher.Hint { path: "/media/Day1/b.mov", score: 90 }], "/media", "") == "Day1/b.mov (90 %)"
+    assert hint_text([relink.matcher.Hint { path: "/old/sub/b.mov", score: 100 }], "", "/old") == "sub/b.mov (100 %)"
+}

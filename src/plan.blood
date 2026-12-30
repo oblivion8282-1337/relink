@@ -1,0 +1,229 @@
+namespace relink.plan
+
+/// One call on Resolve.
+@derive(Eq, Show)
+pub enum Step {
+    /// Resolve looks for the clips' files under `folder`, recursively; every clip
+    /// property survives. Measured on Resolve 21.2: it refuses (returns False) when a
+    /// name occurs in more than one subfolder, and takes the topmost file otherwise,
+    /// which is why the plan only uses it for a file that is alone with its name below
+    /// `folder`.
+    ByFolder { folder: str, media_ids: Vec<str> }
+    /// Points one clip at an exact path: the file was renamed, only its case differs, or
+    /// the user chose between files with the same name. The adapter restores the flags
+    /// this call drops.
+    ByPath { media_id: str, path: str }
+}
+
+/// What is about to change, kept for the log.
+@derive(std.Json, Eq, Show)
+pub struct Change {
+    pub media_id: str
+    pub name: str
+    pub old_path: str
+    pub new_path: str
+}
+
+/// A selected clip the plan left alone, with the reason in words.
+@derive(Eq, Show)
+pub struct Skipped {
+    pub name: str
+    pub reason: str
+}
+
+pub struct Plan {
+    pub steps: Vec<Step>
+    pub changes: Vec<Change>
+    pub skipped: Vec<Skipped>
+}
+
+pub const REASON_MISSING: str = "nicht gefunden"
+pub const REASON_AMBIGUOUS: str = "mehrdeutig, Datei wählen"
+
+/// Decides how to relink the selected clips. `chosen` maps a clip to the path the user
+/// picked for it (`media_id` -> path); it wins over the search result.
+pub fn build(move clips: Vec<relink.model.Clip>, selected: Set<str>, chosen: Map<str, str>, index: relink.scan.Index) -> Plan {
+    let paths: Vec<Step> = []
+    let changes: Vec<Change> = []
+    let skipped: Vec<Skipped> = []
+    // Folder steps are gathered per folder (Resolve takes several clips in one call) and
+    // emitted in the order the folders first come up.
+    let folders: Vec<str> = []
+    let ids: Map<str, Vec<str>> = Map.new()
+    for clip in move clips {
+        if !selected.contains(clip.media_id) { continue }
+        let found = if chosen.get_cloned(clip.media_id) is .Some(picked) {
+            picked
+        } else {
+            match relink.matcher.propose(clip, index).target {
+                .Unique { path, .. } => path
+                .Sequence { path, .. } => path
+                .None => {
+                    skipped.push(Skipped { name: clip.name.clone(), reason: REASON_MISSING })
+                    continue
+                }
+                .Ambiguous { .. } => {
+                    skipped.push(Skipped { name: clip.name.clone(), reason: REASON_AMBIGUOUS })
+                    continue
+                }
+            }
+        }
+        let same_name = relink.names.file_name(found) == clip.file_name
+        let folder = relink.names.parent(found)
+        if same_name && index.count_under(clip.file_name, folder) == 1 {
+            let list = ids.get_cloned(folder.clone()) ?? []
+            if list.is_empty() { folders.push(folder.clone()) }
+            list.push(clip.media_id.clone())
+            ids.insert(folder.clone(), move list)
+        } else {
+            paths.push(.ByPath { media_id: clip.media_id.clone(), path: found.clone() })
+        }
+        changes.push(Change {
+            media_id: clip.media_id.clone(), name: clip.name.clone(), old_path: clip.file_path.clone(), new_path: found,
+        })
+    }
+    let steps: Vec<Step> = []
+    for folder in move folders {
+        steps.push(.ByFolder { folder, media_ids: ids.get_cloned(folder.clone()) ?? [] })
+    }
+    for step in move paths { steps.push(step) }
+    Plan { steps, changes, skipped }
+}
+
+/// The plan as requests for the adapter.
+pub fn to_actions(move steps: Vec<Step>) -> Vec<relink.model.Action> {
+    let out: Vec<relink.model.Action> = []
+    for step in move steps {
+        match step {
+            .ByFolder { folder, media_ids } => out.push(relink.model.Action { kind: "relink_folder", folder, media_ids }),
+            .ByPath { media_id, path } => out.push(relink.model.Action { kind: "replace_clip", media_id, path }),
+        }
+    }
+    out
+}
+
+/// The changes whose call Resolve accepted: a refused call leaves its clips as they were,
+/// so only these go into the log and the result line.
+pub fn accepted(move changes: Vec<Change>, results: Vec<relink.model.ActionResult>) -> Vec<Change> {
+    let done = Set.new<str>()
+    for r in results {
+        if !r.ok { continue }
+        if r.kind == "replace_clip" { done.insert(r.media_id.clone()) }
+        for id in r.media_ids { done.insert(id.clone()) }
+    }
+    let out: Vec<Change> = []
+    for change in move changes {
+        if done.contains(change.media_id.clone()) { out.push(change) }
+    }
+    out
+}
+
+priv fn clip(media_id: str, name: str, file_path: str) -> relink.model.Clip {
+    relink.model.Clip {
+        media_id: media_id.clone(), name: name.clone(), folder: "", file_path: file_path.clone(), file_name: relink.names.file_name(file_path),
+        online: "Online", kind: "Video", duration: "", fps: 0.0, resolution: "", frames: "",
+    }
+}
+
+priv fn tree() -> relink.scan.Index needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/new/Day1", "/new/Day2", "/new/x", "/new/y", "/new/z/deep", "/new/renamed"] { std.sys.Fs.make_dir_all(dir)? }
+    for file in [
+        "/new/Day1/A001C001.mp4", "/new/Day1/A001C002.mp4", "/new/Day2/A001C003.mp4", "/new/x/A001C004.mp4",
+        "/new/y/A001C004.mp4", "/new/z/A001C005.mp4", "/new/z/deep/A001C005.mp4", "/new/renamed/B001C006.mp4",
+    ] {
+        std.sys.write_text(file, "x")?
+    }
+    relink.scan.scan(["/new"])
+}
+
+priv fn selected(ids: [str]) -> Set<str> {
+    let set = Set.new<str>()
+    for id in ids { set.insert(id.clone()) }
+    set
+}
+
+test "unique files are relinked by folder, one call per folder" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let clips: Vec<relink.model.Clip> = [
+            clip("1", "A001C001.mp4", "/old/A001C001.mp4"), clip("2", "A001C002.mp4", "/old/A001C002.mp4"),
+            clip("3", "A001C003.mp4", "/old/sub/A001C003.mp4"),
+        ]
+        let plan = build(move clips, selected(["1", "2", "3"]), Map.new<str, str>(), index)
+        assert plan.skipped.is_empty() && plan.changes.len() == 3 && plan.steps.len() == 2
+        assert plan.steps[0] == .ByFolder { folder: "/new/Day1", media_ids: ["1", "2"] }
+        assert plan.steps[1] == .ByFolder { folder: "/new/Day2", media_ids: ["3"] }
+        assert plan.changes[2].old_path == "/old/sub/A001C003.mp4" && plan.changes[2].new_path == "/new/Day2/A001C003.mp4"
+        let actions = to_actions(move plan.steps)
+        assert actions.len() == 2 && actions[0].kind == "relink_folder" && actions[0].media_ids == ["1", "2"]
+        assert actions[1].folder == "/new/Day2" && actions[1].path == ""
+    }
+}
+
+test "unselected clips are left alone, missing and ambiguous ones are skipped" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let clips: Vec<relink.model.Clip> = [
+            clip("1", "A001C001.mp4", "/old/A001C001.mp4"), clip("4", "A001C004.mp4", "/old/A001C004.mp4"),
+            clip("9", "gone.mp4", "/old/gone.mp4"),
+        ]
+        let plan = build(move clips, selected(["4", "9"]), Map.new<str, str>(), index)
+        assert plan.steps.is_empty() && plan.changes.is_empty() && plan.skipped.len() == 2
+        assert plan.skipped[0].name == "A001C004.mp4" && plan.skipped[0].reason == REASON_AMBIGUOUS
+        assert plan.skipped[1].name == "gone.mp4" && plan.skipped[1].reason == REASON_MISSING
+    }
+}
+
+test "a chosen file resolves an ambiguity; its own folder is used when the name is alone there" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let clips: Vec<relink.model.Clip> = [clip("4", "A001C004.mp4", "/old/A001C004.mp4"), clip("5", "A001C005.mp4", "/old/A001C005.mp4")]
+        // Ambiguous between x/ and y/: the user picks y/.
+        let chosen = Map.new<str, str>()
+        chosen.insert("4", "/new/y/A001C004.mp4")
+        let plan = build(move clips, selected(["4", "5"]), chosen, index)
+        assert plan.steps.len() == 1 && plan.changes.len() == 1
+        assert plan.steps[0] == .ByFolder { folder: "/new/y", media_ids: ["4"] }
+        // Clip 5 stays ambiguous (z/ against z/deep/) and is skipped until the user picks.
+        assert plan.skipped.len() == 1 && plan.skipped[0].name == "A001C005.mp4"
+        assert plan.skipped[0].reason == REASON_AMBIGUOUS
+    }
+}
+
+test "only the changes of accepted calls count as done" {
+    let changes: Vec<Change> = [
+        Change { media_id: "1", name: "a.mp4", old_path: "/old/a.mp4", new_path: "/new/Day1/a.mp4" },
+        Change { media_id: "2", name: "b.mp4", old_path: "/old/b.mp4", new_path: "/new/Day1/b.mp4" },
+        Change { media_id: "6", name: "c.mp4", old_path: "/old/c.mp4", new_path: "/new/renamed/c.mp4" },
+    ]
+    let results: Vec<relink.model.ActionResult> = [
+        relink.model.ActionResult { kind: "relink_folder", ok: true, media_ids: ["1", "2"] },
+        relink.model.ActionResult { kind: "replace_clip", ok: false, media_id: "6", path: "/new/renamed/c.mp4" },
+    ]
+    let done = accepted(move changes, results)
+    assert done.len() == 2 && done[0].media_id == "1" && done[1].media_id == "2"
+    // A folder call that Resolve refused relinked none of its clips.
+    let two: Vec<Change> = [Change { media_id: "1", name: "a.mp4", old_path: "/old/a.mp4", new_path: "/new/Day1/a.mp4" }]
+    let refused: Vec<relink.model.ActionResult> = [relink.model.ActionResult { kind: "relink_folder", ok: false, media_ids: ["1"] }]
+    assert accepted(move two, refused).is_empty()
+}
+
+test "a deeper choice or a renamed file goes by exact path or the file's own folder" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let clips: Vec<relink.model.Clip> = [clip("5", "A001C005.mp4", "/old/A001C005.mp4"), clip("6", "A001C006.mp4", "/old/A001C006.mp4")]
+        let chosen = Map.new<str, str>()
+        chosen.insert("5", "/new/z/deep/A001C005.mp4")
+        chosen.insert("6", "/new/renamed/B001C006.mp4")
+        let plan = build(move clips, selected(["5", "6"]), chosen, index)
+        assert plan.skipped.is_empty() && plan.steps.len() == 2
+        // Below z/ the name occurs twice, but below the chosen file's own folder it is
+        // alone, so Resolve may search that folder.
+        assert plan.steps[0] == .ByFolder { folder: "/new/z/deep", media_ids: ["5"] }
+        assert plan.steps[1] == .ByPath { media_id: "6", path: "/new/renamed/B001C006.mp4" }
+        assert plan.changes[1].name == "A001C006.mp4" && plan.changes[1].new_path == "/new/renamed/B001C006.mp4"
+        let actions = to_actions(move plan.steps)
+        assert actions[0].kind == "relink_folder" && actions[0].folder == "/new/z/deep"
+        assert actions[1].kind == "replace_clip" && actions[1].preserve_subclips && actions[1].media_ids.is_empty()
+    }
+}

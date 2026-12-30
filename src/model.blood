@@ -1,0 +1,105 @@
+namespace relink.model
+
+/// A clip in Resolve's media pool, as `bridge/resolve_bridge.py` reports it for `{"op":"list"}`.
+/// Field names are the JSON keys.
+@derive(std.Json, Show)
+pub struct Clip {
+    pub media_id: str
+    pub name: str
+    /// Media-pool folder; "" is the pool root, subfolders are joined with "/".
+    pub folder: str
+    pub file_path: str
+    pub file_name: str
+    /// Resolve's cached `Online Status`. It stays "Online" after files move (measured on
+    /// Resolve 21.2), so the tool checks the disk itself and only displays this.
+    pub online: str
+    /// "Video + Audio", "Video", "Audio", "Still", "Timeline", ...
+    pub kind: str
+    pub duration: str
+    pub fps: f64
+    pub resolution: str
+    pub frames: str
+}
+
+/// A request for the adapter; encoded with `std.json.encode`.
+@derive(std.Json)
+pub struct Request {
+    pub op: str
+    pub media_id: str = ""
+    pub actions: Vec<Action> = []
+}
+
+/// One relink step. `relink_folder` makes Resolve look for the clips' file names under
+/// `folder` (recursively); `replace_clip` points one clip at the exact `path`.
+@derive(std.Json, Eq, Show)
+pub struct Action {
+    pub kind: str
+    pub media_id: str = ""
+    pub path: str = ""
+    pub media_ids: Vec<str> = []
+    pub folder: str = ""
+    pub preserve_subclips: bool = true
+}
+
+@derive(std.Json)
+pub struct PingReply {
+    pub ok: bool
+    pub product: str = ""
+    pub version: str = ""
+    pub error: str = ""
+    pub hint: str = ""
+}
+
+@derive(std.Json)
+pub struct ListReply {
+    pub ok: bool
+    pub project: str = ""
+    pub clips: Vec<Clip> = []
+    pub error: str = ""
+    pub hint: str = ""
+}
+
+@derive(std.Json)
+pub struct ActionResult {
+    pub kind: str
+    pub ok: bool
+    pub media_id: str = ""
+    pub media_ids: Vec<str> = []
+    pub path: str = ""
+    pub error: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct ApplyReply {
+    pub ok: bool
+    pub results: Vec<ActionResult> = []
+    pub error: str = ""
+    pub hint: str = ""
+}
+
+test "decode a clip list" {
+    let raw = r#"{"ok":true,"project":"relink","clips":[{"media_id":"a1","name":"DSC_1694.R3D","folder":"","file_path":"/v/DSC_1694.R3D","file_name":"DSC_1694.R3D","online":"Online","kind":"Video + Audio","duration":"00:01:49:02","fps":25.0,"resolution":"4128x2322","frames":"2727"},{"media_id":"a2","name":"seq","folder":"B/A","file_path":"/v/seq/frame_[0001-0025].png","file_name":"frame_[0001-0025].png","online":"Offline","kind":"Video","duration":"00:00:01:00","fps":25.0,"resolution":"640x360","frames":"25"}]}"#
+    let reply = std.json.decode<ListReply>(raw)?
+    assert reply.ok && reply.project == "relink" && reply.clips.len() == 2
+    let clip = reply.clips[0]
+    assert clip.media_id == "a1" && clip.kind == "Video + Audio" && clip.fps == 25.0 && clip.frames == "2727"
+    assert reply.clips[1].folder == "B/A" && reply.clips[1].file_path == "/v/seq/frame_[0001-0025].png"
+}
+
+test "decode replies with defaults and unknown keys" {
+    let ping = std.json.decode<PingReply>(r#"{"ok":false,"error":"not_connected","hint":"start Resolve"}"#)?
+    assert !ping.ok && ping.error == "not_connected" && ping.hint == "start Resolve" && ping.version == ""
+    let apply = std.json.decode<ApplyReply>(r#"{"ok":true,"results":[{"kind":"replace_clip","media_id":"a1","path":"/x.mp4","ok":true,"error":null},{"kind":"relink_folder","media_ids":["a2","a3"],"ok":false,"error":null}]}"#
+    )?
+    assert apply.ok && apply.results.len() == 2
+    assert apply.results[0].ok && apply.results[0].error is .None && apply.results[1].media_ids.len() == 2
+}
+
+test "encode a request" {
+    let req = Request { op: "apply", actions: [Action { kind: "relink_folder", media_ids: ["a", "b"], folder: "/new" }] }
+    let text = std.json.encode(req)
+    assert text.contains(r#""op":"apply""#) && text.contains(r#""kind":"relink_folder""#)
+    assert text.contains(r#""media_ids":["a","b"]"#) && text.contains(r#""folder":"/new""#)
+    let ping = std.json.encode(Request { op: "ping" })
+    assert ping == r#"{"op":"ping","media_id":"","actions":[]}"#
+}

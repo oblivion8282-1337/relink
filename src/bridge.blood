@@ -1,0 +1,134 @@
+namespace relink.bridge
+
+/// The Python adapter plus the interpreter that answered `ping`.
+pub struct Bridge {
+    pub python: str
+    pub script: str
+    pub product: str
+    pub version: str
+}
+
+@derive(Eq, Show)
+pub enum BridgeError {
+    ScriptNotFound
+    NoInterpreter
+    /// The adapter answered `{"ok":false}`: `code` is its error code.
+    Rejected { code: str, hint: str }
+    BadOutput { detail: str }
+    TimedOut
+    Io { detail: str }
+}
+
+const TIMEOUT_NS: u64 = 60_000_000_000u64
+const PING: str = r#"{"op":"ping"}"#
+
+/// Runs one request and returns the adapter's raw JSON line.
+pub fn call(b: Bridge, request: str) -> str needs { std.sys.Process } fails { BridgeError } {
+    try {
+        let cmd = std.sys.command(b.python)
+        std.sys.arg(mut cmd, "-I")
+        std.sys.arg(mut cmd, b.script)
+        std.sys.timeout(mut cmd, TIMEOUT_NS)
+        let child = std.sys.spawn_stdin(cmd)?
+        // `child` is linear: a failed write must not skip its `close`, so the failure is
+        // held back as a value until the child is consumed.
+        let written = try std.sys.PipeChild.write_all(mut child, std.bytes.of_str(request))
+        let out = std.sys.PipeChild.close(move child)?
+        let _ = written?
+        if out.timed_out { fail .TimedOut }
+        let line = out.stdout.trim()
+        if line.is_empty() {
+            let stderr = out.stderr.trim()
+            fail .BadOutput { detail: if stderr.is_empty() { "no output" } else { stderr.clone() } }
+        }
+        line
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { detail: "$kind: $path" }
+        _ => ?
+    }
+}
+
+/// Places the adapter script may live: an explicit choice, next to the executable,
+/// or in the source tree during development.
+pub fn script_candidates() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { BridgeError } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("RELINK_BRIDGE") is .Some(explicit) { out.push(explicit) }
+    try {
+        if std.path.parent_view(std.sys.Process.self_path()?) is .Some(dir) {
+            out.push(std.path.join(dir, "resolve_bridge.py"))
+            out.push(std.path.join(std.path.join(dir, ".."), std.path.join("bridge", "resolve_bridge.py")))
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { detail: "$kind: $path" }
+    }
+    out.push(std.path.join("bridge", "resolve_bridge.py"))
+    try {
+        for candidate in move out {
+            if std.sys.Fs.exists(candidate)? { return candidate }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { detail: "$kind: $path" }
+    }
+    fail .ScriptNotFound
+}
+
+priv fn ping_once(python: str, script: str) -> Result<relink.model.PingReply, BridgeError> needs { std.sys.Process } {
+    let b = Bridge { python: python.clone(), script: script.clone(), product: "", version: "" }
+    let line = match try call(b, PING) {
+        .Ok(line) => line
+        .Err(e) => return .Err(e)
+    }
+    match try std.json.decode<relink.model.PingReply>(line) {
+        .Ok(reply) => .Ok(reply)
+        .Err(_) => .Err(.BadOutput { detail: line })
+    }
+}
+
+/// Finds the adapter and an interpreter that answers `ping`.
+/// An adapter that runs but reports a problem (Resolve not running, no project) is reported
+/// right away: trying other interpreters would not change it.
+pub fn open() -> Result<Bridge, BridgeError> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let script = match try script_candidates() {
+        .Ok(script) => script
+        .Err(e) => return .Err(e)
+    }
+    let candidates = match try relink.platform.python_candidates() {
+        .Ok(candidates) => candidates
+        .Err(e) => return .Err(.Io { detail: "$e" })
+    }
+    for python in candidates {
+        match ping_once(python, script) {
+            .Ok(reply) => return .Ok(Bridge { python: python.clone(), script: script.clone(), product: reply.product, version: reply.version })
+            .Err(.Rejected { code, hint }) => return .Err(.Rejected { code, hint })
+            .Err(_) => ()
+        }
+    }
+    .Err(.NoInterpreter)
+}
+
+pub fn list(b: Bridge) -> relink.model.ListReply needs { std.sys.Process } fails { BridgeError } {
+    let raw = call(b, r#"{"op":"list"}"#)?
+    try { std.json.decode<relink.model.ListReply>(raw)? } catch {
+        std.json.Bad { .. } => fail .BadOutput { detail: raw }
+    }
+}
+
+pub fn apply(b: Bridge, move actions: Vec<relink.model.Action>) -> relink.model.ApplyReply needs { std.sys.Process } fails { BridgeError } {
+    let raw = call(b, std.json.encode(relink.model.Request { op: "apply", actions: move actions }))?
+    try { std.json.decode<relink.model.ApplyReply>(raw)? } catch {
+        std.json.Bad { .. } => fail .BadOutput { detail: raw }
+    }
+}
+
+/// Shows a clip in Resolve's media pool. `select` answers with the same shape as `ping`.
+pub fn select(b: Bridge, media_id: str) -> relink.model.PingReply needs { std.sys.Process } fails { BridgeError } {
+    let raw = call(b, std.json.encode(relink.model.Request { op: "select", media_id: media_id.clone() }))?
+    try { std.json.decode<relink.model.PingReply>(raw)? } catch {
+        std.json.Bad { .. } => fail .BadOutput { detail: raw }
+    }
+}
+
+test "the error type shows its details" {
+    let e: BridgeError = .Rejected { code: "not_connected", hint: "start Resolve" }
+    assert "$e" == "BridgeError.Rejected { code: not_connected, hint: start Resolve }"
+}

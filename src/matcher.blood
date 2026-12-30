@@ -1,0 +1,227 @@
+namespace relink.matcher
+
+/// Where a clip's file turned up under the search folder.
+@derive(Eq, Show)
+pub enum Target {
+    /// Nothing with that name.
+    None
+    /// Exactly one file with that name. `same_name` is false when only the case differs;
+    /// Resolve's own search wants the exact name, such a file needs its exact path.
+    Unique { path: str, folder: str, same_name: bool }
+    /// One run of frames with the clip's prefix and extension.
+    Sequence { path: str, folder: str, same_name: bool }
+    /// The same name in several places; the user has to choose.
+    Ambiguous { paths: Vec<str> }
+}
+
+/// A file with a different name that still looks related (a renamed copy). Hints are
+/// offered to the user, never applied on their own.
+pub struct Hint {
+    pub path: str
+    /// How much of the clip's name the candidate still contains, in percent.
+    pub score: u64
+}
+
+pub struct Proposal {
+    pub target: Target
+    pub hints: Vec<Hint>
+}
+
+/// Whether the search settled the clip by itself: one file or one sequence was found.
+/// An ambiguity or nothing needs the user.
+pub fn settled(target: Target) -> bool {
+    match target {
+        .Unique { .. } | .Sequence { .. } => true
+        .None | .Ambiguous { .. } => false
+    }
+}
+
+/// Renamed copies: a similar stem that keeps the clip's counters (`A001C001` stays
+/// `A001C001`; when a counter differs, the file is another clip). The score says how much
+/// of the clip's name the candidate still contains; the best three are offered.
+pub const HINT_MIN: f64 = 0.9
+pub const HINT_MIN_STEM: u64 = 4
+pub const HINT_MAX: u64 = 3
+
+pub fn propose(clip: relink.model.Clip, index: relink.scan.Index) -> Proposal {
+    let file = if clip.file_name.is_empty() { relink.names.file_name(clip.file_path) } else { clip.file_name.clone() }
+    if relink.names.parse_sequence(file) is .Some(seq) {
+        let hits = index.find_sequence(seq.prefix, seq.ext)
+        if hits.len() == 0 { return Proposal { target: .None, hints: [] } }
+        if hits.len() == 1 {
+            let entry = index.entries[hits[0]]
+            return Proposal { target: .Sequence { path: entry.path.clone(), folder: entry.dir.clone(), same_name: entry.name == file }, hints: [] }
+        }
+        return Proposal { target: ambiguous(hits, index, clip.file_path), hints: [] }
+    }
+    let hits = index.find(file)
+    if hits.len() == 1 {
+        let entry = index.entries[hits[0]]
+        return Proposal { target: .Unique { path: entry.path.clone(), folder: entry.dir.clone(), same_name: entry.name == file }, hints: [] }
+    }
+    if hits.len() > 1 { return Proposal { target: ambiguous(hits, index, clip.file_path), hints: [] } }
+    Proposal { target: .None, hints: hints_for(file, index) }
+}
+
+/// Same-named files, the one closest to the clip's old path first.
+priv fn ambiguous(hits: Vec<u64>, index: relink.scan.Index, old_path: str) -> Target {
+    let paths: Vec<str> = []
+    for h in hits { paths.push(index.entries[h].path.clone()) }
+    paths.sort_by { a, b => common_segments(old_path, b).cmp(common_segments(old_path, a)) }
+    .Ambiguous { paths: move paths }
+}
+
+/// Leading path segments both names share.
+pub fn common_segments(a: str, b: str) -> u64 {
+    let pa = segments(a)
+    let pb = segments(b)
+    let n = std.num.min(pa.len(), pb.len())
+    let shared: u64 = 0
+    for i in 0..n {
+        if pa[i] != pb[i] { break }
+        shared += 1
+    }
+    shared
+}
+
+priv fn segments(path: str) -> Vec<str> {
+    let unix = path.replace("\\", "/")
+    let out: Vec<str> = []
+    for part in move unix.split("/") {
+        if !part.is_empty() { out.push(part) }
+    }
+    out
+}
+
+priv fn hints_for(file: str, index: relink.scan.Index) -> Vec<Hint> {
+    let want = relink.names.split(file).stem
+    if want.len() < HINT_MIN_STEM { return [] }
+    let want_digits = relink.names.digit_runs(want)
+    let found: Vec<Hint> = []
+    for entry in index.entries {
+        let stem = relink.names.split(entry.name).stem
+        if !relink.names.keeps_counters(want_digits, relink.names.digit_runs(stem)) { continue }
+        let score = (relink.names.containment(std.text.lower(want), std.text.lower(stem)) * 100.0).to_u64()
+        if score.to_f64() >= HINT_MIN * 100.0 { found.push(Hint { path: entry.path.clone(), score }) }
+    }
+    found.sort_by { a, b => b.score.cmp(a.score) }
+    let out: Vec<Hint> = []
+    for hint in move found {
+        if out.len() == HINT_MAX { break }
+        out.push(hint)
+    }
+    out
+}
+
+/// Whether the clip's file is on disk. A sequence counts as present when its first and
+/// last frame are; Resolve names it `frame_[0001-0025].png`, which is not a file itself.
+pub fn on_disk(clip: relink.model.Clip) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = if clip.file_name.is_empty() { relink.names.file_name(clip.file_path) } else { clip.file_name.clone() }
+    if relink.names.parse_sequence(file) is .Some(seq) {
+        let dir = relink.names.parent(clip.file_path)
+        let first = "${seq.prefix}${relink.names.padded(seq.first, seq.width)}${seq.ext}"
+        let last = "${seq.prefix}${relink.names.padded(seq.last, seq.width)}${seq.ext}"
+        return std.sys.Fs.exists(std.path.join(dir, first))? && std.sys.Fs.exists(std.path.join(dir, last))?
+    }
+    std.sys.Fs.exists(clip.file_path)?
+}
+
+/// The offline clips of a pool, sorted by name; clips without a file are left out.
+pub fn offline(move clips: Vec<relink.model.Clip>) -> Vec<relink.model.Clip> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<relink.model.Clip> = []
+    for clip in move clips {
+        if clip.file_path.is_empty() { continue }
+        if !on_disk(clip)? { out.push(clip) }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+priv fn clip(media_id: str, file_path: str) -> relink.model.Clip {
+    relink.model.Clip {
+        media_id: media_id.clone(), name: relink.names.file_name(file_path), folder: "", file_path: file_path.clone(),
+        file_name: relink.names.file_name(file_path), online: "Online", kind: "Video", duration: "",
+        fps: 0.0, resolution: "", frames: "",
+    }
+}
+
+priv fn tree() -> relink.scan.Index needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/new/Day1", "/new/Day2", "/new/x", "/new/y", "/new/seq"] { std.sys.Fs.make_dir_all(dir)? }
+    for file in [
+        "/new/Day1/A001C001.mp4", "/new/Day2/A001C002.MOV", "/new/x/A001C003.mp4", "/new/y/A001C003.mp4",
+        "/new/seq/frame_0001.png", "/new/seq/frame_0002.png", "/new/A001C004_prores.mov", "/new/interview_new.wav",
+        "/new/A001C004_v2.mp4",
+    ] {
+        std.sys.write_text(file, "x")?
+    }
+    relink.scan.scan(["/new"])
+}
+
+test "a unique file is found whatever its case" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let p = propose(clip("a", "/old/A001C001.mp4"), index)
+        assert p.target == .Unique { path: "/new/Day1/A001C001.mp4", folder: "/new/Day1", same_name: true }
+        assert p.hints.is_empty()
+        let q = propose(clip("b", "/old/A001C002.mov"), index)
+        assert q.target == .Unique { path: "/new/Day2/A001C002.MOV", folder: "/new/Day2", same_name: false }
+    }
+}
+
+test "same name in two places needs a choice, nearest first" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let p = propose(clip("c", "/old/Day1/A001C003.mp4"), index)
+        assert p.target == .Ambiguous { paths: ["/new/x/A001C003.mp4", "/new/y/A001C003.mp4"] }
+        assert p.hints.is_empty()
+    }
+}
+
+test "sequences match by prefix and extension" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let p = propose(clip("s", "/old/seq/frame_[0001-0002].png"), index)
+        assert p.target == .Sequence { path: "/new/seq/frame_[0001-0002].png", folder: "/new/seq", same_name: true }
+        let q = propose(clip("s", "/old/seq/frame_[0001-0025].png"), index)
+        assert q.target == .Sequence { path: "/new/seq/frame_[0001-0002].png", folder: "/new/seq", same_name: false }
+        assert propose(clip("s", "/old/other_[0001-0002].png"), index).target is .None
+    }
+}
+
+test "a missing file offers renamed copies with the same counters only" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        let p = propose(clip("h", "/old/A001C004.mp4"), index)
+        assert p.target is .None
+        // A suffix with a digit of its own is still the same clip.
+        assert p.hints.len() == 2 && p.hints[0].score >= 90
+        assert p.hints[0].path == "/new/A001C004_prores.mov" && p.hints[1].path == "/new/A001C004_v2.mp4"
+        // A001C001 and A001C002 are 86 % alike, but another clip never becomes a hint;
+        // the same name with another extension does (a transcoded copy).
+        let q = propose(clip("q", "/old/A001C002.mp4"), index)
+        assert q.target is .None && q.hints.len() == 1 && q.hints[0].path == "/new/Day2/A001C002.MOV"
+        let r = propose(clip("r", "/old/interview.wav"), index)
+        assert r.hints.len() == 1 && r.hints[0].path == "/new/interview_new.wav"
+    }
+}
+
+test "on disk knows sequences" {
+    provide { std.sys.MemFs } {
+        let index = tree()?
+        assert index.entries.len() > 0
+        assert on_disk(clip("a", "/new/Day1/A001C001.mp4"))?
+        assert !on_disk(clip("b", "/new/gone.mp4"))?
+        assert on_disk(clip("s", "/new/seq/frame_[0001-0002].png"))?
+        assert !on_disk(clip("s", "/new/seq/frame_[0001-0009].png"))?
+        assert !on_disk(clip("s", "/new/other/frame_[0001-0002].png"))?
+        let clips: Vec<relink.model.Clip> = [clip("2", "/new/gone2.mp4"), clip("t", ""), clip("1", "/new/gone1.mp4"), clip("k", "/new/Day1/A001C001.mp4")]
+        let off = offline(move clips)?
+        assert off.len() == 2 && off[0].name == "gone1.mp4" && off[1].name == "gone2.mp4"
+    }
+}
+
+test "common segments" {
+    assert common_segments("/a/b/c/x.mp4", "/a/b/d/y.mp4") == 2
+    assert common_segments("/a/b", "/a/b") == 2 && common_segments("/a", "/b") == 0
+    assert common_segments("C:\\a\\b\\x.mp4", "C:/a/b/y.mp4") == 3
+}

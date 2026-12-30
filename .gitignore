@@ -1,0 +1,12 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/relink
+# ZCode session files and Python bytecode caches
+.zcode/
+__pycache__/

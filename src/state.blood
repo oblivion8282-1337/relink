@@ -1,0 +1,502 @@
+namespace relink.app
+
+/// What the window shows about its connection to Resolve.
+@derive(Eq, Show)
+pub enum Phase {
+    /// Nothing loaded yet.
+    Connecting
+    Ready
+    /// Resolve or the adapter is unreachable; `text` says what to do.
+    Failed { text: str }
+}
+
+/// One offline clip and what the search offers for it.
+pub struct Row {
+    pub clip: relink.model.Clip
+    pub proposal: relink.matcher.Proposal
+}
+
+/// Everything the window shows. `reduce` is the only writer.
+pub struct State {
+    pub phase: Phase = .Connecting
+    pub project: str = ""
+    pub pool_total: u64 = 0
+    pub rows: Vec<Row> = []
+    pub query: str = ""
+    /// The search folder the user chose; "" for none. The folders the files last lay in
+    /// are always searched as well (see `roots_for`).
+    pub folder: str = ""
+    pub index: Option<relink.scan.Index> = .None
+    /// Rows the user took out of the selection (`media_id`); every row is selected
+    /// until it is unchecked.
+    pub unchecked: Set<str>
+    /// Paths the user picked for clips the search could not settle.
+    pub chosen: Map<str, str>
+    /// The clip shown in the details pane (`media_id`), "" for none.
+    pub detail: str = ""
+    /// A message at the bottom of the window; "" hides it.
+    pub notice: str = ""
+    /// Whether the folder picker is open.
+    pub picker: bool = false
+    /// Where the built-in folder browser stands, and the folders inside it.
+    pub browser: str = ""
+    pub dirs: Vec<str> = []
+    /// Whether a call to Resolve is running (the button waits for it).
+    pub busy: bool = false
+}
+
+/// The project as last read from Resolve; `offline` holds only clips whose files
+/// are not on disk.
+pub struct Snapshot {
+    pub project: str
+    pub total: u64
+    pub offline: Vec<relink.model.Clip>
+}
+
+/// What a relink run did.
+pub struct Outcome {
+    /// The clips Resolve relinked, with their old and new paths.
+    pub changes: Vec<relink.plan.Change> = []
+    /// The calls Resolve refused, in words.
+    pub refused: Vec<str> = []
+    /// The selected clips without a target; the run left them alone.
+    pub skipped: Vec<relink.plan.Skipped> = []
+    /// Whether the undo log took the run; the log is what an undo would rely on, so a
+    /// log that could not be written is worth a message.
+    pub logged: bool = true
+}
+
+pub enum Msg {
+    Start
+    Refresh
+    Loaded(Result<Snapshot, str>)
+    SetFolder(str)
+    PickFolder
+    FolderPicked(Option<str>)
+    FolderCancelled
+    BrowserDirs(Vec<str>)
+    Scanned(Result<relink.scan.Index, str>)
+    SetQuery(str)
+    Toggle(str)
+    ToggleAll
+    Show(str)
+    /// The user picks `path` for a clip, from the candidates or the hints.
+    Use(str, str)
+    BrowserPath(str)
+    BrowserUp
+    BrowserOpen(str)
+    BrowserChoose
+    BrowserCancel
+    DismissNotice
+    /// Relink the selected rows that have a target.
+    Relink
+    ShowInPool(str)
+    /// Whether Resolve selected the clip in its media pool.
+    Shown(bool)
+    Applied(Result<Outcome, str>)
+}
+
+/// Work for the window loop: `reduce` decides it, `on` in `view.blood` runs it.
+@derive(Eq, Show)
+pub enum Cmd {
+    LoadClips
+    /// Read these folders; the result arrives as `Scanned`.
+    Scan(Vec<str>)
+    /// Relink, then append the changes to the undo log.
+    Apply { actions: Vec<relink.model.Action>, changes: Vec<relink.plan.Change>, skipped: Vec<relink.plan.Skipped> }
+    ShowInPool(str)
+    /// The native folder dialog, then `zenity`/`kdialog`; where neither exists,
+    /// `FolderPicked(.None)` makes `reduce` open the built-in browser instead.
+    PickFolder
+    /// The folders inside `browser` for the built-in browser.
+    ListDirs(str)
+}
+
+pub fn State.new() -> State {
+    State { unchecked: Set.new<str>(), chosen: Map.new<str, str>() }
+}
+
+/// Rows in display order: the ones whose clip name or path contains the query.
+pub fn visible(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let q = std.text.lower(s.query.trim())
+    for i in 0..s.rows.len() {
+        let row = s.rows[i]
+        if q.is_empty() || std.text.lower(row.clip.name).contains(q) || std.text.lower(row.clip.file_path).contains(q) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Where to look for the listed clips: the search folder, then the folder each clip's
+/// file last lay in. A file that was moved into a subfolder turns up there, which is
+/// the case Resolve's own relink misses.
+pub fn roots_for(s: State) -> Vec<str> {
+    let roots: Vec<str> = []
+    if !s.folder.is_empty() { roots.push(s.folder.clone()) }
+    for row in s.rows {
+        let old = relink.names.parent(row.clip.file_path)
+        if old.is_empty() || relink.names.includes(roots, old) { continue }
+        roots.push(old)
+    }
+    roots
+}
+
+/// How many rows "Verknüpfen" will relink: the selected ones with a target, or with a
+/// file the user chose for them.
+pub fn relinkable(s: State) -> u64 {
+    let n: u64 = 0
+    for row in s.rows {
+        if s.unchecked.contains(row.clip.media_id.clone()) { continue }
+        if relink.matcher.settled(row.proposal.target) || s.chosen.contains(row.clip.media_id.clone()) { n += 1 }
+    }
+    n
+}
+
+/// The plan behind "Verknüpfen": the selected rows. It lists the ones it cannot settle,
+/// so the result can name them.
+pub fn plan_for(s: State) -> relink.plan.Plan {
+    let clips: Vec<relink.model.Clip> = []
+    let selected = Set.new<str>()
+    for row in s.rows {
+        if s.unchecked.contains(row.clip.media_id.clone()) { continue }
+        clips.push(row.clip.clone())
+        selected.insert(row.clip.media_id.clone())
+    }
+    let empty = relink.scan.Index {
+        roots: [], entries: [], by_name: Map.new<str, Vec<u64>>(), by_sequence: Map.new<str, Vec<u64>>(),
+        dirs_seen: 0, files_seen: 0, unreadable: [],
+    }
+    match s.index {
+        .Some(index) => relink.plan.build(move clips, selected, s.chosen, index)
+        .None => relink.plan.build(move clips, selected, s.chosen, empty)
+    }
+}
+
+/// Rows for `clips` with proposals from the index, or without a target when there is none.
+pub fn rows_for(move clips: Vec<relink.model.Clip>, index: Option<relink.scan.Index>) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for clip in move clips {
+        let proposal = match index {
+            .Some(found) => relink.matcher.propose(clip, found)
+            .None => relink.matcher.Proposal { target: .None, hints: [] }
+        }
+        rows.push(Row { clip, proposal })
+    }
+    rows
+}
+
+/// Forgets unchecked rows and the details pane for clips that are no longer listed.
+priv fn prune(mut s: State) {
+    let ids = Set.new<str>()
+    for row in s.rows { ids.insert(row.clip.media_id.clone()) }
+    let kept = Set.new<str>()
+    for id in s.unchecked.items_view() {
+        if ids.contains(id) { kept.insert(id.clone()) }
+    }
+    s.unchecked = kept
+    let detail = s.detail.clone()
+    if !detail.is_empty() && !ids.contains(detail) { s.detail = "" }
+}
+
+priv fn relink(mut s: State, mut cmds: Vec<Cmd>) {
+    let plan = plan_for(s)
+    if plan.steps.is_empty() {
+        if s.rows.is_empty() {
+            s.notice = "Keine Clips fehlen."
+        } else if plan.skipped.is_empty() {
+            s.notice = "Nichts ausgewählt – zum Verknüpfen die Zeilen ankreuzen."
+        } else {
+            s.notice = "Nichts verknüpft, kein Treffer für ${skipped_text(plan.skipped)}. Einen Kandidaten anklicken oder den Suchordner wechseln."
+        }
+    } else if s.busy {
+        s.notice = "Resolve arbeitet noch – einen Moment."
+    } else {
+        s.busy = true
+        cmds.push(.Apply { actions: relink.plan.to_actions(move plan.steps), changes: move plan.changes, skipped: move plan.skipped })
+    }
+}
+
+/// Names and reasons of the clips a plan left alone: `a.mp4 (nicht gefunden), …`.
+priv fn skipped_text(skipped: Vec<relink.plan.Skipped>) -> str {
+    let parts: Vec<str> = []
+    for left in skipped { parts.push("${left.name} (${left.reason})") }
+    std.text.join(parts, ", ")
+}
+
+pub fn reduce(mut s: State, move msg: Msg) -> Vec<Cmd> {
+    let cmds: Vec<Cmd> = []
+    match msg {
+        .Start | .Refresh => {
+            if s.rows.is_empty() { s.phase = .Connecting }
+            cmds.push(.LoadClips)
+        }
+        .Loaded(.Err(text)) => {
+            s.phase = .Failed { text }
+            s.busy = false
+        }
+        .Loaded(.Ok(snapshot)) => {
+            s.phase = .Ready
+            s.project = snapshot.project
+            s.pool_total = snapshot.total
+            s.rows = rows_for(move snapshot.offline, s.index)
+            prune(mut s)
+            s.busy = false
+            // The disk may have changed since the last look, and other clips bring
+            // other old folders.
+            cmds.push(.Scan(roots_for(s)))
+        }
+        .SetFolder(path) | .FolderPicked(.Some(path)) => {
+            s.folder = path.clone()
+            cmds.push(.Scan(roots_for(s)))
+        }
+        .FolderPicked(.None) => {
+            s.picker = true
+            if s.browser.is_empty() { s.browser = s.folder.clone() }
+            cmds.push(.ListDirs(s.browser.clone()))
+        }
+        .FolderCancelled => ()
+        .BrowserDirs(dirs) => s.dirs = dirs
+        .PickFolder => cmds.push(.PickFolder),
+        .Scanned(.Err(text)) => s.notice = text,
+        .Scanned(.Ok(index)) => {
+            // A search folder that cannot be read is worth a word. An old folder that
+            // is gone is normal: it was renamed or moved.
+            let folder = s.folder.clone()
+            if !folder.is_empty() && index.unreadable.contains(folder.clone()) {
+                s.notice = "Der Ordner „${folder}“ ließ sich nicht lesen."
+            }
+            let clips: Vec<relink.model.Clip> = []
+            for row in s.rows { clips.push(row.clip.clone()) }
+            s.index = .Some(index)
+            s.rows = rows_for(move clips, s.index)
+        }
+        .SetQuery(q) => s.query = q
+        .Toggle(id) => {
+            if !s.unchecked.remove(id.clone()) { s.unchecked.insert(id) }
+        }
+        .ToggleAll => {
+            if s.unchecked.is_empty() {
+                for row in s.rows { s.unchecked.insert(row.clip.media_id.clone()) }
+            } else {
+                s.unchecked = Set.new<str>()
+            }
+        }
+        .Show(id) => s.detail = id,
+        .Use(id, path) => {
+            s.chosen.insert(id, path)
+            s.notice = "Übernommen – „Verknüpfen“ wendet es an."
+        }
+        .BrowserPath(path) => {
+            s.browser = path.clone()
+            cmds.push(.ListDirs(path))
+        }
+        .BrowserUp => {
+            s.browser = relink.names.parent(s.browser.clone())
+            cmds.push(.ListDirs(s.browser.clone()))
+        }
+        .BrowserOpen(dir) => {
+            s.browser = std.path.join(s.browser.clone(), dir)
+            cmds.push(.ListDirs(s.browser.clone()))
+        }
+        .BrowserChoose => {
+            let path = s.browser.trim().clone()
+            s.picker = false
+            if !path.is_empty() {
+                s.folder = path.clone()
+                cmds.push(.Scan(roots_for(s)))
+            }
+        }
+        .BrowserCancel => s.picker = false,
+        .DismissNotice => s.notice = "",
+        .Relink => relink(mut s, mut cmds),
+        .ShowInPool(id) => cmds.push(.ShowInPool(id)),
+        .Shown(ok) => if !ok { s.notice = "Resolve konnte den Clip im Media Pool nicht markieren." }
+        .Applied(.Err(text)) => {
+            // Resolve may have relinked some clips before the problem, so the list is
+            // read again rather than trusted.
+            s.busy = false
+            s.notice = text
+            cmds.push(.LoadClips)
+        }
+        .Applied(.Ok(outcome)) => {
+            s.notice = outcome_text(outcome)
+            s.busy = false
+            cmds.push(.LoadClips)
+        }
+    }
+    cmds
+}
+
+/// The result line of a relink run.
+priv fn outcome_text(o: Outcome) -> str {
+    let n = o.changes.len()
+    let linked = if n == 1 { "1 Clip verknüpft" } else { "$n Clips verknüpft" }
+    let left = if o.skipped.is_empty() { "" } else { "; kein Treffer für ${skipped_text(o.skipped)}" }
+    let refused = if o.refused.is_empty() { "" } else { "; Resolve hat ${o.refused.len()} Aufruf(e) abgelehnt: ${std.text.join(o.refused, ", ")}" }
+    let log = if o.logged || n == 0 { "" } else { "; das Undo-Log konnte nicht geschrieben werden" }
+    "$linked$left$refused$log"
+}
+
+priv fn changes(n: u64) -> Vec<relink.plan.Change> {
+    let out: Vec<relink.plan.Change> = []
+    for i in 0..n {
+        out.push(relink.plan.Change { media_id: "$i", name: "c$i.mp4", old_path: "/old/c$i.mp4", new_path: "/new/c$i.mp4" })
+    }
+    out
+}
+
+priv fn skipped(name: str) -> Vec<relink.plan.Skipped> {
+    [relink.plan.Skipped { name: name.clone(), reason: relink.plan.REASON_MISSING }]
+}
+
+priv fn clip(id: str, name: str) -> relink.model.Clip {
+    relink.model.Clip {
+        media_id: id.clone(), name: name.clone(), folder: "", file_path: "/old/$name", file_name: name.clone(), online: "Online",
+        kind: "Video", duration: "", fps: 0.0, resolution: "", frames: "",
+    }
+}
+
+test "start loads the clips; a failure is shown and clears the busy flag" {
+    let s = State.new()
+    assert reduce(mut s, .Start) == [.LoadClips] && s.phase == .Connecting
+    s.busy = true
+    assert reduce(mut s, .Loaded(.Err("Resolve läuft nicht"))).is_empty()
+    assert s.phase == .Failed { text: "Resolve läuft nicht" } && !s.busy
+}
+
+test "a snapshot fills the rows, a scan settles them, the button plans" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/new/Day1")?
+        std.sys.write_text("/new/Day1/A001C001.mp4", "x")?
+        std.sys.write_text("/new/Day1/A001C002.mp4", "x")?
+        let old: Vec<str> = ["/old"]
+        let roots: Vec<str> = ["/new", "/old"]
+        let s = State.new()
+        // Loading asks for the clips' old folders; there is no search folder yet.
+        let cmds = reduce(mut s, .Loaded(.Ok(Snapshot { project: "relink", total: 5, offline: [clip("1", "A001C001.mp4"), clip("2", "A001C002.mp4"), clip("3", "gone.mp4")] })))
+        assert cmds.len() == 1 && cmds[0] == .Scan(old)
+        assert s.phase == .Ready && s.project == "relink" && s.pool_total == 5 && s.rows.len() == 3
+        assert s.rows[0].proposal.target is .None && relinkable(s) == 0
+        // Without any target the button says what is missing instead of doing nothing.
+        let _ = reduce(mut s, .Relink)
+        assert s.notice == "Nichts verknüpft, kein Treffer für A001C001.mp4 (nicht gefunden), A001C002.mp4 (nicht gefunden), gone.mp4 (nicht gefunden). Einen Kandidaten anklicken oder den Suchordner wechseln."
+        assert !s.busy
+        // A search folder joins the old folders.
+        let _ = reduce(mut s, .SetFolder("/new"))
+        assert s.folder == "/new" && roots_for(s) == roots
+        let _ = reduce(mut s, .Scanned(.Ok(relink.scan.scan(roots))))
+        assert s.rows[0].proposal.target == .Unique { path: "/new/Day1/A001C001.mp4", folder: "/new/Day1", same_name: true }
+        assert s.rows[2].proposal.target is .None
+        // Every row is selected by default; the button counts the ones it can relink.
+        assert relinkable(s) == 2
+        let plan = plan_for(s)
+        assert plan.steps.len() == 1 && plan.steps[0] == .ByFolder { folder: "/new/Day1", media_ids: ["1", "2"] }
+        assert plan.skipped.len() == 1 && plan.skipped[0].name == "gone.mp4"
+        // An unchecked row is left out altogether; the others name the clip without a hit.
+        let _ = reduce(mut s, .Toggle("2"))
+        assert relinkable(s) == 1 && plan_for(s).steps.len() == 1 && plan_for(s).changes.len() == 1
+        let cmds = reduce(mut s, .Relink)
+        assert cmds.len() == 1 && cmds[0] is .Apply { .. } && s.busy
+        // While Resolve works, the button waits.
+        let _ = reduce(mut s, .Relink)
+        assert s.notice == "Resolve arbeitet noch – einen Moment."
+        let after = reduce(mut s, .Applied(.Ok(Outcome { changes: changes(1), skipped: skipped("gone.mp4") })))
+        assert after == [.LoadClips] && !s.busy
+        assert s.notice == "1 Clip verknüpft; kein Treffer für gone.mp4 (nicht gefunden)"
+        // A run that partly failed reloads the list too, so it shows what really changed.
+        let after = reduce(mut s, .Applied(.Ok(Outcome { refused: ["relink_folder /new/Day1"] })))
+        assert after == [.LoadClips] && s.notice == "0 Clips verknüpft; Resolve hat 1 Aufruf(e) abgelehnt: relink_folder /new/Day1"
+        assert reduce(mut s, .Applied(.Err("abgebrochen"))) == [.LoadClips]
+        assert s.notice == "abgebrochen" && !s.busy
+        // The undo log is what an undo would rely on, so a log that was not written is said.
+        let unlogged = Outcome { changes: changes(1), logged: false }
+        assert outcome_text(unlogged) == "1 Clip verknüpft; das Undo-Log konnte nicht geschrieben werden"
+        assert outcome_text(Outcome { changes: changes(3) }) == "3 Clips verknüpft"
+        let refused = Outcome { changes: changes(2), refused: ["replace_clip /x.mp4"], logged: false }
+        assert outcome_text(refused) == "2 Clips verknüpft; Resolve hat 1 Aufruf(e) abgelehnt: replace_clip /x.mp4; das Undo-Log konnte nicht geschrieben werden"
+        // Showing a clip in the pool is a convenience; only a refusal is mentioned.
+        let _ = reduce(mut s, .Shown(true))
+        assert s.notice == "abgebrochen"
+        let _ = reduce(mut s, .Shown(false))
+        assert s.notice == "Resolve konnte den Clip im Media Pool nicht markieren."
+        // The header checkbox selects every row while some are out, and takes every
+        // row out when all are selected.
+        let _ = reduce(mut s, .ToggleAll)
+        assert s.unchecked.is_empty() && relinkable(s) == 2
+        let _ = reduce(mut s, .ToggleAll)
+        assert s.unchecked.len() == 3 && relinkable(s) == 0
+        let _ = reduce(mut s, .Relink)
+        assert s.notice == "Nichts ausgewählt – zum Verknüpfen die Zeilen ankreuzen." && !s.busy
+        let _ = reduce(mut s, .ToggleAll)
+        assert s.unchecked.is_empty()
+        // A search folder that cannot be read is said; a vanished old folder is not.
+        let _ = reduce(mut s, .SetFolder("/gone"))
+        let _ = reduce(mut s, .Scanned(.Ok(relink.scan.scan(["/gone", "/old"]))))
+        assert s.notice == "Der Ordner „/gone“ ließ sich nicht lesen."
+    }
+}
+
+test "files moved into a subfolder of their old folder are found without a search folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/old/sub")?
+        std.sys.write_text("/old/sub/gone.mp4", "x")?
+        let s = State.new()
+        let _ = reduce(mut s, .Loaded(.Ok(Snapshot { project: "p", total: 2, offline: [clip("3", "gone.mp4")] })))
+        let _ = reduce(mut s, .Scanned(.Ok(relink.scan.scan(["/old"]))))
+        assert s.rows[0].proposal.target == .Unique { path: "/old/sub/gone.mp4", folder: "/old/sub", same_name: true }
+        assert relinkable(s) == 1 && s.folder == ""
+    }
+}
+
+test "a user choice counts as settled" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/new/Day1")?
+        std.sys.write_text("/new/Day1/A001C001.mp4", "x")?
+        std.sys.write_text("/new/Day1/A001C002_sync.mp4", "x")?
+        let s = State.new()
+        let _ = reduce(mut s, .Loaded(.Ok(Snapshot { project: "p", total: 2, offline: [clip("1", "A001C001.mp4"), clip("2", "A001C002.mp4")] })))
+        let _ = reduce(mut s, .SetFolder("/new"))
+        let _ = reduce(mut s, .Scanned(.Ok(relink.scan.scan(["/new", "/old"]))))
+        assert s.rows[1].proposal.hints.len() == 1 && relinkable(s) == 1
+        let _ = reduce(mut s, .Use("2", "/new/Day1/A001C002_sync.mp4"))
+        assert relinkable(s) == 2
+        let plan = plan_for(s)
+        assert plan.steps.len() == 2 && plan.skipped.is_empty()
+        assert plan.steps[1] == .ByPath { media_id: "2", path: "/new/Day1/A001C002_sync.mp4" }
+        assert plan.changes[1].new_path == "/new/Day1/A001C002_sync.mp4"
+    }
+}
+
+test "folder picking falls back to the built-in browser" {
+    let s = State.new()
+    let want: Vec<str> = ["/media"]
+    assert reduce(mut s, .PickFolder) == [.PickFolder] && !s.picker
+    assert reduce(mut s, .FolderPicked(.None)) == [.ListDirs("")]
+    assert s.picker && s.browser == ""
+    let _ = reduce(mut s, .BrowserPath("/media"))
+    let _ = reduce(mut s, .BrowserDirs(["Day1", "Day2"]))
+    assert s.dirs == ["Day1", "Day2"]
+    let _ = reduce(mut s, .BrowserOpen("Day1"))
+    assert s.browser == "/media/Day1"
+    let _ = reduce(mut s, .BrowserUp)
+    assert s.browser == "/media"
+    let _ = reduce(mut s, .FolderCancelled)
+    assert s.picker
+    assert reduce(mut s, .BrowserChoose) == [.Scan(want)]
+    assert !s.picker && s.folder == "/media"
+    let _ = reduce(mut s, .FolderPicked(.Some("/elsewhere")))
+    assert s.folder == "/elsewhere"
+    assert reduce(mut s, .DismissNotice).is_empty()
+}
+
+test "visible rows follow the query" {
+    let s = State.new()
+    let _ = reduce(mut s, .Loaded(.Ok(Snapshot { project: "p", total: 2, offline: [clip("1", "A001.mp4"), clip("2", "B002.mp4")] })))
+    assert visible(s) == [0, 1]
+    let _ = reduce(mut s, .SetQuery(" b00 "))
+    assert visible(s) == [1]
+    let _ = reduce(mut s, .SetQuery("zzz"))
+    assert visible(s).is_empty()
+}

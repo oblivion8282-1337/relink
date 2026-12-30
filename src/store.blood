@@ -1,0 +1,138 @@
+namespace relink.store
+
+/// What the tool remembers between starts: the last search folder, so the window opens
+/// with results. "" for none.
+@derive(std.Json, Eq)
+pub struct Settings {
+    pub folder: str = ""
+}
+
+/// One relink run for the undo log: every path change with the time it happened.
+@derive(std.Json)
+pub struct LogEntry {
+    pub at: str
+    pub project: str
+    pub changes: Vec<relink.plan.Change>
+}
+
+const SETTINGS_FILE: str = "settings.json"
+const LOG_FILE: str = "undo.jsonl"
+
+/// The folder for the tool's files: `$RELINK_STATE_DIR` if set, then the platform's
+/// place for per-user state; `.None` when the system names none.
+pub fn state_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("RELINK_STATE_DIR") is .Some(dir) { return .Some(dir) }
+    if std.os.windows() {
+        let base = std.sys.Env.var("LOCALAPPDATA") ?? std.sys.Env.var("USERPROFILE") ?? return .None
+        return .Some(std.path.join(base, std.path.join("Relink", "State")))
+    }
+    let home = std.sys.Env.var("HOME") ?? return .None
+    if std.os.macos() {
+        return .Some(std.path.join(home, std.path.join(std.path.join("Library", "Application Support"), "Relink")))
+    }
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(home, std.path.join(".local", "state"))
+    .Some(std.path.join(base, "relink"))
+}
+
+/// A file's text, or `.None` when it cannot be read.
+priv fn read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+}
+
+/// The JSON value in `text`, or `.None` when it does not parse.
+priv fn decode<T: std.Json>(text: str) -> Option<T> {
+    try { .Some(std.json.decode<T>(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Writes `text` to the file `name` in the state folder, creating the folder when needed;
+/// false when the system refuses.
+priv fn write(name: str, text: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = state_dir() else { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, name), text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// The remembered settings; the defaults when nothing was saved or the file is unreadable.
+pub fn load() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let .Some(dir) = state_dir() else { return Settings {} }
+    let .Some(text) = read(std.path.join(dir, SETTINGS_FILE)) else { return Settings {} }
+    decode<Settings>(text) ?? Settings {}
+}
+
+/// Remembers the settings for the next start; false when they could not be written.
+pub fn save(settings: Settings) -> bool needs { std.sys.Env, std.sys.Fs } {
+    write(SETTINGS_FILE, std.json.encode(settings))
+}
+
+/// Appends a run to the undo log, one JSON object per line; false when the log could not
+/// be written, so the caller can say so. `relink log` shows the log.
+pub fn log(project: str, move changes: Vec<relink.plan.Change>) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if changes.is_empty() { return true }
+    let old = if state_dir() is .Some(dir) { read(std.path.join(dir, LOG_FILE)) ?? "" } else { "" }
+    // `Clock.now` counts nanoseconds since boot; only `Clock.wall` is the time of day.
+    let entry = LogEntry { at: std.time.format_rfc3339(std.sys.Clock.wall()), project: project.clone(), changes: move changes }
+    write(LOG_FILE, "${old}${std.json.encode(entry)}\n")
+}
+
+/// The logged runs, oldest first; lines that do not parse are skipped.
+pub fn log_entries() -> Vec<LogEntry> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<LogEntry> = []
+    let .Some(dir) = state_dir() else { return out }
+    let .Some(text) = read(std.path.join(dir, LOG_FILE)) else { return out }
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        let .Some(entry) = decode<LogEntry>(line.clone()) else { continue }
+        out.push(entry)
+    }
+    out
+}
+
+priv fn change(media_id: str, name: str) -> relink.plan.Change {
+    relink.plan.Change { media_id: media_id.clone(), name: name.clone(), old_path: "/old/$name", new_path: "/new/$name" }
+}
+
+test "settings and the undo log round-trip" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("RELINK_STATE_DIR", "/state/relink")
+        assert load() == Settings {} && log_entries().is_empty()
+        assert save(Settings { folder: "/media/Day1" })
+        assert load() == Settings { folder: "/media/Day1" }
+        assert log("relink", [change("a", "A001.mp4")])
+        // Nothing relinked, nothing logged.
+        assert log("relink", [])
+        assert log("other", [change("b", "B.wav")])
+        let entries = log_entries()
+        assert entries.len() == 2 && entries[0].project == "relink" && entries[0].changes.len() == 1
+        assert entries[0].changes[0].new_path == "/new/A001.mp4" && !entries[0].at.is_empty()
+        assert entries[1].project == "other" && entries[1].changes[0].name == "B.wav"
+        // A line that is not JSON is skipped, the rest is kept.
+        let path = "/state/relink/undo.jsonl"
+        std.sys.write_text(path, "garbage\n${std.sys.Fs.read_text(path)?}")?
+        assert log_entries().len() == 2
+    }
+}
+
+test "a broken settings file falls back to defaults" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        std.sys.Env.Test.set("RELINK_STATE_DIR", "/state/relink")
+        std.sys.Fs.make_dir_all("/state/relink")?
+        std.sys.write_text("/state/relink/settings.json", "{ not json")?
+        assert load() == Settings {}
+    }
+}
+
+test "without a state folder nothing is kept" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test } {
+        // The test environment starts empty: no RELINK_STATE_DIR, no HOME.
+        assert state_dir() is .None
+        assert load() == Settings {} && !save(Settings { folder: "/x" })
+        assert !log("p", [change("a", "A.mp4")]) && log_entries().is_empty()
+    }
+}

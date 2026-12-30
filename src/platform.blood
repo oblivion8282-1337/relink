@@ -1,0 +1,35 @@
+namespace relink.platform
+
+/// Python interpreters that ship with DaVinci Resolve. They match the `fusionscript`
+/// module Resolve is installed with, so they come before anything on PATH.
+pub fn bundled_pythons() -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if std.os.linux() {
+        for root in ["/opt/resolve", "/home/resolve"] {
+            let python = std.path.join(std.path.join(root, "bin"), "ResolvePython")
+            if std.sys.Fs.exists(python)? { out.push(python) }
+        }
+    } else if std.os.macos() {
+        // The version suffix changes between releases, so the directory is read.
+        // Unverified: written from Resolve's documentation, not run on a Mac yet.
+        let libs = "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Libraries"
+        if std.sys.Fs.exists(libs)? {
+            for entry in std.sys.Fs.list(libs)? {
+                if entry.kind is .Dir && entry.name.starts_with("python3") {
+                    let python = std.path.join(std.path.join(std.path.join(libs, entry.name), "bin"), "python3")
+                    if std.sys.Fs.exists(python)? { out.push(python) }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Interpreters to try, best first: `$RELINK_PYTHON`, Resolve's own, then `python3` on PATH.
+pub fn python_candidates() -> Vec<str> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    if std.sys.Env.var("RELINK_PYTHON") is .Some(explicit) { out.push(explicit) }
+    for python in move bundled_pythons()? { out.push(python) }
+    if std.sys.which("python3", .AllowScripts) is .Some(found) { out.push(found) }
+    out
+}

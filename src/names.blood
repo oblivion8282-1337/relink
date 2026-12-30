@@ -1,0 +1,319 @@
+namespace relink.names
+
+/// An image sequence the way Resolve writes it: `frame_[0001-0025].png`.
+pub struct Sequence {
+    pub prefix: str
+    pub first: u64
+    pub last: u64
+    /// Digits per frame number, kept so the name can be rebuilt.
+    pub width: u64
+    /// With the dot, as in the name: `.png`.
+    pub ext: str
+}
+
+/// A file name split at its last dot: `A001C001.mp4` → `A001C001` and `mp4` (lowercase).
+pub struct Name {
+    pub stem: str
+    pub ext: str
+}
+
+/// A frame of a numbered sequence: `frame_0001` → prefix `frame_`, 4 digits, number 1.
+pub struct Frame {
+    pub prefix: str
+    pub width: u64
+    pub number: u64
+}
+
+/// File types Resolve can link. Anything else is not indexed.
+pub const MEDIA_EXTS: [str; 60] = [
+    "mp4", "mov", "mxf", "avi", "mkv", "mts", "m2ts", "m2v", "mpg", "mpeg", "wmv", "flv", "webm", "3gp",
+    "r3d", "braw", "arx", "cine", "dci", "dpx", "exr", "tif", "tiff", "png", "jpg", "jpeg", "bmp", "gif",
+    "webp", "heic", "heif", "psd", "tga", "hdr", "dng", "nef", "cr2", "cr3", "arw", "raf", "orf", "rw2",
+    "wav", "mp3", "aac", "flac", "aiff", "aif", "ogg", "m4a", "wma", "ac3", "opus", "mka", "cin", "mp2",
+    "vob", "ivf", "j2k", "jp2",
+]
+
+/// Folders that never hold the originals someone moved: Resolve caches, proxies, trash.
+pub const SKIP_DIRS: [str; 10] = [
+    "cacheclip", "optimized media", "proxy", "proxies", "$$recycle.bin", "system volume information",
+    "@eadir", "#recycle", ".trashes", ".trash",
+]
+
+/// Fewer digits than this is part of a name (`A001C001`, camera clip counters), not a
+/// frame number; Resolve reads numbered files as sequences from four digits.
+pub const MIN_FRAME_DIGITS: u64 = 4
+
+const SEP_UNIX: u8 = 0x2Fu8
+const SEP_WINDOWS: u8 = 0x5Cu8
+const DIGIT_LO: u8 = 0x30u8
+const DIGIT_HI: u8 = 0x39u8
+
+priv fn is_digit(b: u8) -> bool { b >= DIGIT_LO && b <= DIGIT_HI }
+
+/// `find` as an `Option`, for matching.
+priv fn find_in(s: str, needle: str) -> Option<u64> {
+    try { .Some(std.text.find(s, needle)?) } catch { std.NotFound => .None }
+}
+
+/// A decimal number as an `Option`, for matching.
+priv fn parse(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+}
+
+/// Parses Resolve's bracket notation; anything else is `.None`.
+pub fn parse_sequence(file_name: str) -> Option<Sequence> {
+    let open = if find_in(file_name, "[") is .Some(at) { at } else { return .None }
+    let close = if find_in(file_name, "]") is .Some(at) { at } else { return .None }
+    if close < open + 8 || close + 2 > file_name.len() { return .None }
+    let range = file_name[(open + 1)..close]
+    let dash = if find_in(range, "-") is .Some(at) { at } else { return .None }
+    // Resolve pads frame numbers; three digits on each side tell a sequence from a name
+    // that merely has brackets.
+    if dash < 3 || range.len() - dash - 1 < 3 { return .None }
+    let first = if parse(range[0..dash]) is .Some(n) { n } else { return .None }
+    let last = if parse(range[(dash + 1)..range.len()]) is .Some(n) { n } else { return .None }
+    if last < first { return .None }
+    .Some(Sequence { prefix: file_name[0..open].clone(), first, last, width: dash, ext: file_name[(close + 1)..file_name.len()].clone() })
+}
+
+/// Writes a sequence back in Resolve's notation.
+pub fn sequence_name(seq: Sequence) -> str {
+    "${seq.prefix}[${padded(seq.first, seq.width)}-${padded(seq.last, seq.width)}]${seq.ext}"
+}
+
+/// `n` in decimal, with leading zeros up to `width`.
+pub fn padded(n: u64, width: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..width { out.push("0") }
+    out.push(digits)
+    out
+}
+
+pub fn split(name: str) -> Name {
+    let parts = name.split(".")
+    let last = parts.len() - 1
+    if parts.len() < 2 || parts[last].is_empty() || parts[0].is_empty() {
+        Name { stem: name.clone(), ext: "" }
+    } else {
+        let ext = std.text.lower(parts[last])
+        Name { stem: name[0..(name.len() - ext.len() - 1)].clone(), ext }
+    }
+}
+
+/// Whether `list` has `item`.
+pub fn includes(list: [str], item: str) -> bool {
+    for entry in list {
+        if entry == item { return true }
+    }
+    false
+}
+
+/// The part after the last `/` or `\`.
+pub fn file_name(path: str) -> str {
+    let cut = boundary(path)
+    path[cut..path.len()].clone()
+}
+
+/// The folder part, without the trailing separator; "" when there is none.
+pub fn parent(path: str) -> str {
+    let cut = boundary(path)
+    if cut == 0 {
+        ""
+    } else {
+        path[0..(cut - 1)].clone()
+    }
+}
+
+/// Index just past the last separator.
+priv fn boundary(path: str) -> u64 {
+    loop (i: u64 = path.len()) {
+        if i == 0 { break 0u64 }
+        let b = path.byte(i - 1)
+        if b == SEP_UNIX || b == SEP_WINDOWS { break i }
+        continue(i - 1)
+    }
+}
+
+pub fn is_media(file: str) -> bool {
+    let ext = split(file).ext
+    for candidate in MEDIA_EXTS {
+        if candidate == ext { return true }
+    }
+    false
+}
+
+pub fn skip_dir(name: str) -> bool {
+    let lower = std.text.lower(name)
+    for candidate in SKIP_DIRS {
+        if candidate == lower { return true }
+    }
+    false
+}
+
+pub fn frame(stem: str) -> Option<Frame> {
+    let n = stem.len()
+    let i = n
+    while i > 0 && is_digit(stem.byte(i - 1)) { i -= 1 }
+    let width = n - i
+    if width < MIN_FRAME_DIGITS || width == n { return .None }
+    let number = if parse(stem[i..n]) is .Some(f) { f } else { return .None }
+    .Some(Frame { prefix: stem[0..i].clone(), width, number })
+}
+
+/// The runs of digits in a name: `A001C001` → `["001", "001"]`. Camera file names differ
+/// only in these, so a renamed copy may add digits (`A001C001_v2`) but must keep the
+/// clip's runs at the front; see `keeps_counters`.
+pub fn digit_runs(name: str) -> Vec<str> {
+    let runs: Vec<str> = []
+    let n = name.len()
+    let i: u64 = 0
+    let start: u64 = 0
+    let in_run = false
+    while i < n {
+        let d = is_digit(name.byte(i))
+        if d && !in_run {
+            start = i
+            in_run = true
+        }
+        if !d && in_run {
+            runs.push(name[start..i].clone())
+            in_run = false
+        }
+        i += 1
+    }
+    if in_run { runs.push(name[start..n].clone()) }
+    runs
+}
+
+/// How many of the shorter name's bigrams the other one has, from 0 to 1: `A001C004` is
+/// fully contained in `A001C004_prores`, so a renamed copy keeps the score 1.
+pub fn containment(a: str, b: str) -> f64 {
+    let ca = codepoints(a)
+    let cb = codepoints(b)
+    if ca.len() < 2 || cb.len() < 2 { return if ca == cb { 1.0 } else { 0.0 } }
+    let shortest = std.num.min(ca.len(), cb.len())
+    shared_bigrams(ca, cb).to_f64() / (shortest - 1).to_f64()
+}
+
+/// Bigrams both names share, each counted as often as the rarer name has it.
+priv fn shared_bigrams(ca: Vec<u32>, cb: Vec<u32>) -> u64 {
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..(ca.len() - 1) {
+        let g = bigram(ca[i], ca[i + 1])
+        counts.insert(g, (counts.get_cloned(g) ?? 0u64) + 1)
+    }
+    let shared: u64 = 0
+    for i in 0..(cb.len() - 1) {
+        let g = bigram(cb[i], cb[i + 1])
+        let seen = counts.get_cloned(g) ?? 0u64
+        if seen > 0 {
+            shared += 1
+            counts.insert(g, seen - 1)
+        }
+    }
+    shared
+}
+
+priv fn bigram(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+
+priv fn codepoints(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        out.push(u)
+    }
+    out
+}
+
+test "sequence names parse and rebuild" {
+    let .Some(seq) = parse_sequence("frame_[0001-0025].png") else { assert false }
+    assert seq.prefix == "frame_" && seq.first == 1 && seq.last == 25 && seq.width == 4 && seq.ext == ".png"
+    assert sequence_name(seq) == "frame_[0001-0025].png"
+    let .Some(big) = parse_sequence("shot.[000120-000999].exr") else { assert false }
+    assert big.first == 120 && big.last == 999 && big.width == 6
+    assert sequence_name(big) == "shot.[000120-000999].exr"
+    assert parse_sequence("A001C001.mp4") is .None
+    assert parse_sequence("frame_[1-2].png") is .None
+    assert parse_sequence("frame_[0025-0001].png") is .None
+    assert parse_sequence("frame_[00-25].png") is .None
+    assert parse_sequence("x[0001-0002]") is .None
+    assert parse_sequence("x[ab-dc].png") is .None
+    assert parse_sequence("x[0001-25].png") is .None
+    assert parse_sequence("x]0001[") is .None
+}
+
+test "padded keeps the width" {
+    assert padded(7, 4) == "0007" && padded(1024, 4) == "1024" && padded(12345, 2) == "12345" && padded(0, 3) == "000"
+}
+
+test "names split at the last dot" {
+    let n = split("A001C001.MP4")
+    assert n.stem == "A001C001" && n.ext == "mp4"
+    assert split("archive.tar.gz").ext == "gz" && split("archive.tar.gz").stem == "archive.tar"
+    assert split("README").ext == "" && split("README").stem == "README"
+    assert split(".hidden").ext == "" && split(".hidden").stem == ".hidden"
+    assert split("trailing.").ext == "" && split("clip.").stem == "clip."
+    assert split("Größe Ä.mp4").stem == "Größe Ä"
+}
+
+test "file names and parents on both path styles" {
+    assert file_name("/media/Day1/A001.mp4") == "A001.mp4" && parent("/media/Day1/A001.mp4") == "/media/Day1"
+    assert file_name("C:\\Media\\A001.mp4") == "A001.mp4" && parent("C:\\Media\\A001.mp4") == "C:\\Media"
+    assert file_name("A001.mp4") == "A001.mp4" && parent("A001.mp4") == ""
+    assert file_name("/a/b/") == "" && parent("/a/b/") == "/a/b"
+    assert parent("/x") == "" && file_name("/") == ""
+    assert file_name("/v/seq/frame_[0001-0025].png") == "frame_[0001-0025].png"
+}
+
+test "media and skip lists" {
+    assert is_media("A001.MP4") && is_media("x.r3d") && is_media("x.BRAW") && is_media("x.wav") && is_media("x.exr")
+    assert !is_media("x.txt") && !is_media("x") && !is_media("x.docx")
+    assert skip_dir("CacheClip") && skip_dir("Optimized Media") && skip_dir("$$RECYCLE.BIN") && skip_dir("@eaDir")
+    assert !skip_dir("Media") && !skip_dir("ProxyMaster") && !skip_dir("Day 1")
+}
+
+test "frame numbers" {
+    let .Some(f) = frame("frame_0001") else { assert false }
+    assert f.prefix == "frame_" && f.width == 4 && f.number == 1
+    assert frame("shot_00120") is .Some && frame("IMG_1234") is .Some
+    assert frame("A001C001") is .None && frame("0123") is .None && frame("clip12") is .None && frame("clip") is .None
+}
+
+test "digit runs" {
+    assert digit_runs("A001C001.mp4") == ["001", "001", "4"]
+    assert digit_runs("interview.wav") == []
+    assert digit_runs("2026-12-30_shot5.mp4") == ["2026", "12", "30", "5", "4"]
+    assert digit_runs("x007") == ["007"]
+}
+
+/// Whether `candidate` starts with the digit runs of `want`: another counter
+/// (`A001C002` for `A001C001`) makes it a different clip, an added suffix
+/// (`A001C001_v2`) does not.
+pub fn keeps_counters(want: Vec<str>, candidate: Vec<str>) -> bool {
+    if candidate.len() < want.len() { return false }
+    for i in 0..want.len() {
+        if candidate[i] != want[i] { return false }
+    }
+    true
+}
+
+test "counters are kept by renames and changed by other clips" {
+    assert keeps_counters(["001", "002"], ["001", "002", "2"])
+    assert keeps_counters([], ["2"]) && keeps_counters(["001"], ["001"])
+    assert !keeps_counters(["001", "001"], ["001", "002", "2"])
+    assert !keeps_counters(["001", "002"], ["001"])
+}
+
+test "containment sees a name inside a longer one" {
+    assert containment("A001C004", "A001C004_prores") == 1.0
+    assert containment("interview", "interview_new") == 1.0
+    assert containment("interview_new", "interview") == 1.0
+    // Neighbouring camera clips look almost alike, which is why the matcher also
+    // demands equal digit runs before it offers a fuzzy hit.
+    assert containment("A001C001", "A001C002") > 0.8 && containment("A001C001", "A001C001") == 1.0
+    assert containment("A001C001", "B999C999") < 0.4
+    assert containment("abc", "xyz") == 0.0 && containment("", "") == 1.0
+    assert containment("a", "a") == 1.0 && containment("a", "b") == 0.0
+    assert containment("a", "ab") == 0.0
+}

@@ -1,0 +1,229 @@
+namespace relink.scan
+
+/// One indexed item: a media file, or a run of numbered frames collapsed into Resolve's
+/// `frame_[0001-0025].png` notation (`frames` is 1 for a file).
+pub struct Entry {
+    pub path: str
+    pub dir: str
+    pub name: str
+    pub frames: u64
+}
+
+/// Frames of one run in one folder, collected while the folder is read.
+struct Group {
+    pub prefix: str
+    pub ext: str
+    pub width: u64
+    pub first: u64
+    pub last: u64
+    pub count: u64
+}
+
+/// What a scan of several folders found. Look files up with `Index.find` and sequences
+/// with `Index.find_sequence`; both hand out positions in `entries`.
+pub struct Index {
+    /// The folders that were read, sorted; a folder inside another one is not listed.
+    pub roots: Vec<str>
+    pub entries: Vec<Entry>
+    /// Lowercased file name -> positions. Frame files are listed under their own name.
+    pub by_name: Map<str, Vec<u64>>
+    /// Lowercased sequence prefix + ext, as in `frame_.png` -> positions.
+    pub by_sequence: Map<str, Vec<u64>>
+    pub dirs_seen: u64
+    pub files_seen: u64
+    /// Folders that could not be read.
+    pub unreadable: Vec<str>
+}
+
+pub fn Index.find(index: Index, name: str) -> Vec<u64> {
+    index.by_name.get_cloned(std.text.lower(name)) ?? []
+}
+
+/// `prefix` and `ext` as Resolve writes them: `frame_` and `.png`.
+pub fn Index.find_sequence(index: Index, prefix: str, ext: str) -> Vec<u64> {
+    index.by_sequence.get_cloned(std.text.lower("${prefix}${ext}")) ?? []
+}
+
+/// How many files called `name` lie in `folder` or anywhere below it. Resolve's own
+/// relink searches a folder recursively and takes the topmost hit, so it is only safe
+/// to hand it a folder when this is 1.
+pub fn Index.count_under(index: Index, name: str, folder: str) -> u64 {
+    let count: u64 = 0
+    for i in index.find(name) {
+        let dir = index.entries[i].dir
+        if dir == folder || under(dir, folder) { count += 1 }
+    }
+    count
+}
+
+/// Whether `dir` lies inside `folder` on either path style.
+priv fn under(dir: str, folder: str) -> bool {
+    if folder.is_empty() { return false }
+    let cut = folder.len() + 1
+    dir.len() > cut && dir[0..folder.len()] == folder
+        && (dir.byte(folder.len()) == 0x2Fu8 || dir.byte(folder.len()) == 0x5Cu8)
+}
+
+pub fn Index.count(index: Index) -> u64 { index.entries.len() }
+
+/// Reads every folder in `roots` recursively: hidden entries, caches and proxies (see
+/// `names.SKIP_DIRS`) and non-media files are left out; symlinks are not followed. A
+/// folder inside another one is read once, with its parent.
+pub fn scan(roots: [str]) -> Index needs { std.sys.Fs } {
+    let kept = outermost(roots.to_vec())
+    let entries: Vec<Entry> = []
+    let unreadable: Vec<str> = []
+    let dirs_seen: u64 = 0
+    let files_seen: u64 = 0
+    let stack: Vec<str> = kept.clone()
+    while stack.len() > 0 {
+        let .Some(dir) = next_dir(mut stack) else { break }
+        dirs_seen += 1
+        try { read_dir(dir, mut stack, mut entries, mut files_seen)? } catch {
+            std.sys.IoError { .. } => unreadable.push(dir.clone())
+        }
+    }
+    entries.sort_by { a, b => a.path.cmp(b.path) }
+    // The same file can come in twice when roots only look different (a trailing slash).
+    let unique: Vec<Entry> = []
+    for entry in move entries {
+        if unique.len() > 0 && unique[unique.len() - 1].path == entry.path { continue }
+        unique.push(entry)
+    }
+    let entries = unique
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    let by_sequence: Map<str, Vec<u64>> = Map.new()
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        add(mut by_name, std.text.lower(entry.name), i)
+        if entry.frames > 1 {
+            let .Some(seq) = relink.names.parse_sequence(entry.name) else { continue }
+            add(mut by_sequence, std.text.lower("${seq.prefix}${seq.ext}"), i)
+        }
+    }
+    Index { roots: kept, entries, by_name, by_sequence, dirs_seen, files_seen, unreadable }
+}
+
+/// The roots without the empty ones, sorted, and without those inside another root.
+priv fn outermost(move roots: Vec<str>) -> Vec<str> {
+    roots.sort()
+    let out: Vec<str> = []
+    for root in move roots {
+        if root.is_empty() { continue }
+        let inside = false
+        for kept in out {
+            if root == kept || under(root, kept) { inside = true }
+        }
+        if !inside { out.push(root) }
+    }
+    out
+}
+
+/// Takes the next folder to read; `.None` once the stack is empty.
+priv fn next_dir(mut stack: Vec<str>) -> Option<str> {
+    try { .Some(stack.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn add(mut map: Map<str, Vec<u64>>, key: str, i: u64) {
+    let list = map.get_cloned(key) ?? []
+    list.push(i)
+    map.insert(key.clone(), move list)
+}
+
+priv fn read_dir(dir: str, mut stack: Vec<str>, mut entries: Vec<Entry>, mut files_seen: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let groups: Map<str, Group> = Map.new()
+    for item in std.sys.Fs.list(dir)? {
+        if item.hidden { continue }
+        if item.kind is .Dir {
+            if !relink.names.skip_dir(item.name) { stack.push(std.path.join(dir, item.name)) }
+        } else if item.kind is .File && relink.names.is_media(item.name) {
+            files_seen += 1
+            let path = std.path.join(dir, item.name)
+            entries.push(Entry { path: path.clone(), dir: dir.clone(), name: item.name.clone(), frames: 1 })
+            let stem = relink.names.split(item.name).stem
+            if relink.names.frame(stem) is .Some(f) {
+                collect(mut groups, f, item.name)
+            }
+        }
+    }
+    for (_key, group) in groups.entries() {
+        if group.count < 2 { continue }
+        let seq = relink.names.Sequence { prefix: group.prefix.clone(), first: group.first, last: group.last, width: group.width, ext: group.ext.clone() }
+        let name = relink.names.sequence_name(seq)
+        entries.push(Entry { path: std.path.join(dir, name), dir: dir.clone(), name, frames: group.count })
+    }
+}
+
+/// Keeps the run's first and last frame number; the key is prefix and extension.
+priv fn collect(mut groups: Map<str, Group>, f: relink.names.Frame, file: str) {
+    let ext = relink.names.split(file).ext
+    let key = std.text.lower("${f.prefix}.$ext")
+    if groups.get_cloned(key) is .Some(old) {
+        groups.insert(key, Group { first: std.num.min(old.first, f.number), last: std.num.max(old.last, f.number), count: old.count + 1, ..old })
+    } else {
+        groups.insert(key, Group { prefix: f.prefix.clone(), ext: ".$ext", width: f.width, first: f.number, last: f.number, count: 1 })
+    }
+}
+
+/// A small media tree in the test file system: two clips, a three-frame sequence, a lone
+/// frame, a pair of three-digit camera clips, caches and a text file.
+priv fn setup_tree() needs { std.sys.Fs } fails { std.sys.IoError } {
+    for dir in ["/m/Day1/seq", "/m/CacheClip", "/m/Proxy", "/m/one", "/m/take"] {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    for file in [
+        "/m/A001C001.mp4", "/m/Day1/A001C002.MP4", "/m/Day1/notes.txt", "/m/Day1/seq/frame_0001.png",
+        "/m/Day1/seq/frame_0002.png", "/m/Day1/seq/frame_0003.png", "/m/CacheClip/A001C003.mp4",
+        "/m/Proxy/A001C004.mp4", "/m/one/frame_0100.exr", "/m/take/A001C005.mp4", "/m/take/A001C006.mp4",
+    ] {
+        std.sys.write_text(file, "x")?
+    }
+}
+
+test "scan finds files, collapses sequences and skips caches" {
+    provide { std.sys.MemFs } {
+        setup_tree()?
+        let index = scan(["/m"])
+        assert index.roots == ["/m"]
+        assert index.files_seen == 8
+        assert index.entries.len() == 9
+        assert index.unreadable.len() == 0
+        let hits = index.find("a001c002.mp4")
+        assert hits.len() == 1 && index.entries[hits[0]].path == "/m/Day1/A001C002.MP4"
+        assert index.find("A001C003.mp4").len() == 0 && index.find("A001C004.mp4").len() == 0
+        assert index.find("notes.txt").len() == 0
+        let seq = index.find_sequence("frame_", ".png")
+        assert seq.len() == 1 && index.entries[seq[0]].name == "frame_[0001-0003].png" && index.entries[seq[0]].frames == 3
+        assert index.entries[seq[0]].path == "/m/Day1/seq/frame_[0001-0003].png"
+        assert index.find("frame_0002.png").len() == 1
+        assert index.find_sequence("frame_", ".exr").len() == 0 && index.find("frame_0100.exr").len() == 1
+        // Three-digit counters are clip names, not frames: nothing is collapsed.
+        assert index.find_sequence("A001C", ".mp4").len() == 0
+        assert index.find("A001C005.mp4").len() == 1 && index.find("A001C006.mp4").len() == 1
+    }
+}
+
+test "an unreadable folder is reported, not fatal" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/ok")?
+        std.sys.write_text("/m/ok/A001.mp4", "x")?
+        let index = scan(["/m"])
+        assert index.find("A001.mp4").len() == 1
+        let empty = scan(["/nowhere"])
+        assert empty.entries.len() == 0 && empty.unreadable == ["/nowhere"]
+    }
+}
+
+test "several roots are read once each, a nested one only with its parent" {
+    provide { std.sys.MemFs } {
+        setup_tree()?
+        std.sys.Fs.make_dir_all("/n/x")?
+        std.sys.write_text("/n/x/A001C001.mp4", "x")?
+        let index = scan(["/m/Day1", "", "/n", "/m", "/m/Day1"])
+        assert index.roots == ["/m", "/n"]
+        // Five folders below /m (the cache and proxy folders are skipped) and two below /n.
+        assert index.entries.len() == 10 && index.dirs_seen == 7
+        assert index.find("a001c002.mp4").len() == 1 && index.find("a001c001.mp4").len() == 2
+        assert scan([]).entries.is_empty()
+    }
+}
