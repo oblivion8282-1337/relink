@@ -1,0 +1,30 @@
+# Runs on every push and pull request: the compiler check, the tests and lint of the
+# Blood package, then the Python adapter's selftest. Tests without a window need no
+# graphics libraries on Linux, so the runner stays plain.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check, test, lint
+        env:
+          # No terminal here: never ask about toolchain downloads.
+          BLOOD_TOOLCHAIN_AUTO: "1"
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint
+      - name: Adapter selftest
+        run: python3 -I bridge/resolve_bridge.py --selftest

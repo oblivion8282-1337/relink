@@ -5,4 +5,5 @@ Package {
     // Lets helper functions (not only `main`) provide the window host of the `ui` package.
     ffi: Ffi {}
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
+    toolchain: "0.0.28"
 }
